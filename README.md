@@ -1,7 +1,7 @@
 # rpmfl — Real Property Management owner portal CLI
 
-[![CI](https://github.com/piekstra/rpm-fl-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/piekstra/rpm-fl-cli/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/piekstra/rpm-fl-cli?sort=semver)](https://github.com/piekstra/rpm-fl-cli/releases)
+[![CI](https://github.com/property-toolbelt/rpm-fl-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/property-toolbelt/rpm-fl-cli/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/property-toolbelt/rpm-fl-cli?sort=semver)](https://github.com/property-toolbelt/rpm-fl-cli/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](#license)
 
 Read your rental portfolio from the command line: properties and leases, the
@@ -20,7 +20,7 @@ estimate, or changes a setting. `rpmfl mcp` serves the same reads to Claude.
 
 ```console
 # from source (recent stable Rust; MSRV 1.89)
-$ cargo install --git https://github.com/piekstra/rpm-fl-cli --locked
+$ cargo install --git https://github.com/property-toolbelt/rpm-fl-cli --locked
 $ make install        # cargo install --locked --path . --force
 ```
 
@@ -136,7 +136,7 @@ Or install the `rpm-fl-cli` plugin from
 command.
 
 **Claude Desktop.** Download `rpmfl-<version>.mcpb` from the
-[latest release](https://github.com/piekstra/rpm-fl-cli/releases/latest) and open it.
+[latest release](https://github.com/property-toolbelt/rpm-fl-cli/releases/latest) and open it.
 It asks for nothing: the bundled `rpmfl` reads the session your installed `rpmfl`
 cached. On macOS the bundled binary is a different program to the keychain, so its
 first call raises a keychain prompt for the `piekstra.rpmfl` item; choose **Always
