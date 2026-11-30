@@ -20,8 +20,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all -- --check
@@ -32,22 +33,16 @@ jobs:
   security:
     name: audit / deny / secrets
     runs-on: ubuntu-latest
-    # gitleaks-action calls the PR API to enumerate the commits to scan, and
-    # cargo-audit posts advisory annotations. Without these the job dies with
-    # "Resource not accessible by integration" — but only on pull_request
-    # events, since a push carries its commits in the payload. Declared here so
-    # the first PR against this repo doesn't fail for a permissions reason
-    # dressed up as a secret-scanning failure.
     permissions:
       contents: read
-      pull-requests: write
-      security-events: write
       checks: write # rustsec/audit-check publishes a check run; without this it dies with "Resource not accessible by integration"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: cargo-audit
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
