@@ -11,11 +11,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/piekstra/rpm-fl-cli"
+    "url": "https://github.com/property-toolbelt/rpm-fl-cli"
   },
-  "homepage": "https://github.com/piekstra/rpm-fl-cli",
-  "documentation": "https://github.com/piekstra/rpm-fl-cli#use-with-claude",
-  "support": "https://github.com/piekstra/rpm-fl-cli/issues",
+  "homepage": "https://github.com/property-toolbelt/rpm-fl-cli",
+  "documentation": "https://github.com/property-toolbelt/rpm-fl-cli#use-with-claude",
+  "support": "https://github.com/property-toolbelt/rpm-fl-cli/issues",
   "license": "AGPL-3.0-only",
   "keywords": [
     "rental-property",

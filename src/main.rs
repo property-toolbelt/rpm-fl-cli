@@ -28,7 +28,7 @@ use config::{
 use dates::RangeArgs;
 
 const BIN: &str = "rpmfl";
-const REPO: &str = "piekstra/rpm-fl-cli";
+const REPO: &str = "property-toolbelt/rpm-fl-cli";
 
 /// Real Property Management owner portal from the command line — properties,
 /// ledger, documents, and statements. Unofficial.
