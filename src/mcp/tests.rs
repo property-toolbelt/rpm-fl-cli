@@ -87,7 +87,7 @@ impl Reads for Fixtures {
 }
 
 fn tools_over(fixtures: Fixtures) -> RpmTools<Fixtures> {
-    RpmTools::new(fixtures, false)
+    RpmTools::new(fixtures)
 }
 
 fn tools() -> RpmTools<Fixtures> {
@@ -978,44 +978,11 @@ fn a_lapsed_session_names_one_command() {
 }
 
 #[test]
-fn while_the_session_is_in_the_variable_the_remedy_names_the_variable() {
-    let mut fixtures = Fixtures::new();
-    fixtures.failure = Some(|| CliError::Auth("session expired".into()));
-    let tools = RpmTools::new(fixtures, true);
-    let text = error(&tools, "rpm_summary", json!({}));
-    assert!(text.contains("$RPMFL_SESSION"), "{text}");
-    assert!(!text.contains("auth login"), "{text}");
-}
-
-#[test]
 fn a_missing_host_is_not_a_tool_arguments_problem() {
-    let e = no_host(CliError::Usage("no portal host".into()));
+    let name = pk_cli_config::profile::ProfileName::parse("home").unwrap();
+    let e = no_host(crate::config::no_host(&name));
     assert_eq!(e.exit_code(), 3, "{e}");
-}
-
-struct Keychain(Option<&'static str>);
-
-impl KeychainRead for Keychain {
-    fn get(&self, _account: &str) -> Result<Option<Secret>, CliError> {
-        Ok(self.0.map(Secret::new))
-    }
-    fn service(&self) -> &str {
-        "piekstra.rpmfl"
-    }
-}
-
-#[test]
-fn the_session_comes_from_the_variable_then_the_keychain() {
-    let unset = "RPMFL_TEST_VARIABLE_NOBODY_SETS";
-    let got = resolve_session(&Keychain(Some("from-keychain")), unset).unwrap();
-    assert_eq!(got.expose(), "from-keychain");
-
-    let e = resolve_session(&Keychain(None), unset).expect_err("none stored");
-    assert_eq!(e.exit_code(), 3, "{e}");
-
-    // `CARGO_MANIFEST_DIR` is set for every test run, and stands in for a session.
-    let got = resolve_session(&Keychain(Some("from-keychain")), "CARGO_MANIFEST_DIR").unwrap();
-    assert_eq!(got.expose(), env!("CARGO_MANIFEST_DIR"));
+    assert!(e.to_string().contains("--profile home"), "{e}");
 }
 
 fn secret(value: &str) -> Secret {

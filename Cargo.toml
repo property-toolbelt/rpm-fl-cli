@@ -1,8 +1,8 @@
 [package]
 name = "rpm-fl-cli"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
-# pk-cli-auth (cli-common v0.27.0) needs 1.89.
+# The newest Rust the cli-common crates this pins need: 1.89.
 rust-version = "1.89"
 description = "Real Property Management (AppFolio) owner portal from the command line — Keychain-secured, agent-friendly. Unofficial."
 license = "AGPL-3.0-only"
@@ -16,26 +16,42 @@ categories = ["command-line-utilities"]
 name = "rpmfl"
 path = "src/main.rs"
 
+[features]
+# The black-box tests' keychain in files and their clock. Never in a release.
+test-keys = []
+
+[[test]]
+name = "sign_in"
+required-features = ["test-keys"]
+
+[[test]]
+name = "cli_surface"
+required-features = ["test-keys"]
+
+[[test]]
+name = "mcp_readonly"
+required-features = ["test-keys"]
+
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0", features = ["reqwest"] }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
-pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
-pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
-pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0" }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
 # `rpmfl mcp`: read-only tools for Claude over stdio or 127.0.0.1 (DESIGN.md §1.9).
-pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0", features = ["stdio", "http"] }
+pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["stdio", "http"] }
 schemars = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
 
 [dev-dependencies]
+tempfile = "3"
 # The MCP profile's conformance checks, for the tests only.
-pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.27.0", features = ["test-util"] }
+pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["test-util"] }
 assert_cmd = "2"
 predicates = "3"
 

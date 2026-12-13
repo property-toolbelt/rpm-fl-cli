@@ -116,6 +116,46 @@ jobs:
             mkdir -p "bin/$t"
             cp "target/$t/release/$exe" "bin/$t/"
           done
+      # No published binary holds the tests' key store or clock (the cargo
+      # feature `test-keys`): every target's binary, and what each tarball
+      # holds, is searched for their names. Searching needs no execution, so
+      # the x86_64 macOS slice is searched too.
+      - name: Search every binary for the tests' names
+        run: |
+          set -euo pipefail
+          held() {
+            for v in RPMFL_TEST_KEYS RPMFL_TEST_NOW; do
+              if grep -aq "$v" "$1"; then echo "::error::$2 holds $v"; exit 1; fi
+            done
+          }
+          for t in ${{ matrix.targets }}; do
+            exe=rpmfl
+            case "$t" in *windows*) exe=rpmfl.exe ;; esac
+            held "target/$t/release/$exe" "the $t binary"
+            unpacked="$(mktemp -d)"
+            tar -C "$unpacked" -xzf "rpmfl-$t.tar.gz"
+            held "$unpacked/$exe" "rpmfl-$t.tar.gz"
+          done
+      # A binary that builds and then fails at startup is not published. This
+      # runs only what exits before any key is read: an account command without
+      # --profile is exit 2. The x86_64 macOS slice cannot run on the arm64
+      # runner.
+      - name: Run what this runner can run
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) b=target/aarch64-apple-darwin/release/rpmfl ;;
+            Windows) b=target/x86_64-pc-windows-msvc/release/rpmfl.exe ;;
+            *) b=target/x86_64-unknown-linux-gnu/release/rpmfl ;;
+          esac
+          "$b" --version
+          "$b" info > /dev/null
+          XDG_CONFIG_HOME="$(mktemp -d)"
+          HOME="$XDG_CONFIG_HOME/home"
+          USERPROFILE="$HOME"
+          export HOME XDG_CONFIG_HOME USERPROFILE
+          set +e; "$b" ownerships --json > /dev/null 2>&1; code=$?; set -e
+          test "$code" -eq 2
       # Claude Desktop picks a binary by OS, not by CPU, so the .mcpb carries
       # one universal macOS binary.
       - name: Universal macOS binary
@@ -125,6 +165,11 @@ jobs:
           lipo -create -output bin/universal-apple-darwin/rpmfl \
             bin/aarch64-apple-darwin/rpmfl bin/x86_64-apple-darwin/rpmfl
           lipo -info bin/universal-apple-darwin/rpmfl
+          for v in RPMFL_TEST_KEYS RPMFL_TEST_NOW; do
+            if grep -aq "$v" bin/universal-apple-darwin/rpmfl; then
+              echo "::error::the universal binary holds $v"; exit 1
+            fi
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bin-${{ runner.os }}

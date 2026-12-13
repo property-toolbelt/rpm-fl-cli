@@ -19,6 +19,29 @@ API key, or refresh flow.
 | 4 | `POST /oportal/users/two_factor/create_token` | **An XHR, not a submit of the visible form.** Fields are its own: `number`, `two_factor_method` (`sms`/`call`), `email_2fa`, `fingerprint`, `dummy_value=not_used`. |
 | 5 | `POST /oportal/users/two_factor` | The verify form's real action — a plain form POST carrying `user[verification_code]` and `user[remember_my_device]`. |
 
+### What a sign-in answer says of the password
+
+`Portal::login` judges the answer to step 2, and `Account::send` keeps it through
+`pk_cli_auth::password_guard`. A record stops every later `auth login` from sending the
+stored password until `auth retry` or a new password.
+
+| The portal's answer | Judged | What happens next |
+|---|---|---|
+| No login page, no `authenticity_token`, no connection before the post | not tried | nothing recorded |
+| 400, 403, 404, 429, 502, 503 or 504 to the post | not tried | nothing recorded: these come before a password is judged |
+| Another status of 400 or above, or the connection lost after the post was sent | outcome unknown | one more `auth login` after 15 minutes; after a second, none |
+| The login page again, the text it shows having the word "locked" (not "blocked" or "unlocked") | locked | none until `auth retry` or a new password |
+| The login page again, or "Invalid email or password" in the text it shows | refused | none until `auth retry` or a new password |
+| The two-factor page, with no terminal | needs a person | no code is requested; none until a person runs `auth login` or `auth retry` at a terminal |
+| The two-factor page, at a terminal | taken | a code is sent and prompted for |
+| Anything else, then the proof read (`GET /oportal/api/owner_ownerships`) bounced to the login page | outcome unknown | as above |
+| Anything else, and the proof read worked or failed any other way | taken | the session is stored |
+
+Both are read from the page's visible text (`visible_text`), never from its scripts or
+attributes. The "locked" wording is a guess: no locked account has been seen, so a locked account may
+be reported as refused. If the portal changes it, change `Portal::login` and this table
+together.
+
 ### The send-code trap
 
 The 2FA page renders a form with a "Send verification code" button, but that
@@ -42,7 +65,7 @@ After step 3/5 the `_oportal_session` cookie authenticates every
 
 Ticking "remember this device" issues a 30-day `2fa_user_token` cookie, and a
 CLI-issued one **does** skip the challenge on later logins. Verified: after a
-completed `rpmfl auth login`, deleting the cached session and logging in again
+completed `rpmfl --profile <NAME> auth login`, deleting the cached session and logging in again
 returned "device recognized — no code needed", repeatably.
 
 The earlier conclusion here was wrong, and the reason is worth recording. A

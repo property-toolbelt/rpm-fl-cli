@@ -1,7 +1,8 @@
 //! Every tool through the real binary against a stub portal on 127.0.0.1, so what
 //! goes over the wire is what is checked: GETs to the read endpoints, and never a
-//! password, a two-factor request or a sign-in. Offline and keychain-free: the
-//! session comes from `$RPMFL_SESSION`, the host from `$RPMFL_BASE_URL`.
+//! password, a two-factor request or a sign-in. Offline and keychain-free: the server
+//! reads the profile `home`, adopted from a sign-in before profiles whose session and
+//! host the test writes, with the keychain in files (the cargo feature `test-keys`).
 //!
 //! The session cookie is marked `Secure`, so it is not sent to this stub's plain
 //! HTTP: nothing here sees it, and the rotation logic is tested in `src/mcp/tests.rs`.
@@ -131,14 +132,28 @@ fn handle(
 
 static DIRS: AtomicU32 = AtomicU32::new(0);
 
-/// An empty, per-test config home: the server must not need a config to start.
-fn empty_config_home() -> PathBuf {
+/// A per-test home with the profile `home`: the sign-in from before profiles, adopted,
+/// its session `dummy-session` and its host `base`.
+fn home_with_profile(base: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "rpmfl-mcp-readonly-{}-{}",
         std::process::id(),
         DIRS.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = dir.join(".config/rpmfl");
+    std::fs::create_dir_all(app.join("test-keys")).unwrap();
+    std::fs::write(app.join("test-keys/session"), "dummy-session").unwrap();
+    let config = json!({"base_url": base, "username": "owner1@example.com"});
+    std::fs::write(app.join("config.json"), config.to_string()).unwrap();
+    let adopted = Command::new(env!("CARGO_BIN_EXE_rpmfl"))
+        .args(["profiles", "adopt", "home"])
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("RPMFL_TEST_KEYS", "1")
+        .output()
+        .unwrap();
+    assert!(adopted.status.success(), "{adopted:?}");
     dir
 }
 
@@ -155,11 +170,14 @@ impl Server {
     }
 
     fn start_at(base: String) -> Self {
+        let home = home_with_profile(&base);
         let mut child = Command::new(env!("CARGO_BIN_EXE_rpmfl"))
-            .arg("mcp")
-            .env("XDG_CONFIG_HOME", empty_config_home())
-            .env("RPMFL_BASE_URL", base)
-            .env("RPMFL_SESSION", "dummy-session")
+            .args(["mcp", "--profile", "home"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("RPMFL_TEST_KEYS", "1")
+            .env_remove("RPMFL_BASE_URL")
+            .env_remove("RPMFL_SESSION")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -287,7 +305,7 @@ fn a_rejected_session_is_an_auth_error_and_nothing_is_sent_but_the_read() {
     }
 }
 
-/// The host comes from the environment or the config, and the session goes to it.
+/// The host comes from the profile's config, and the session goes to it.
 #[test]
 fn a_tool_refuses_a_portal_host_off_https() {
     let mut server = Server::start_at("http://portal.example".into());

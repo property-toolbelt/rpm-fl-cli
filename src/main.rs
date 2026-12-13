@@ -4,39 +4,53 @@
 //! Conforms to piekstra-cli/1. Read-only today: every command observes, none
 //! mutate. Writes (contributions, approvals) are deliberately out of scope.
 
+mod account;
+mod auth;
 mod client;
 mod commands;
 mod config;
+mod credentials;
 mod dates;
 mod diag;
 mod mcp;
+mod profiles;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use pk_cli_auth::{AuthStatus, LoginArgs, LogoutArgs, SetCredentialArgs};
+use pk_cli_auth::password_guard::RetryArgs;
+use pk_cli_auth::reset::{Reset, ResetArgs};
+use pk_cli_auth::{KeyArgs, LogoutArgs, SetCredentialArgs};
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, CliError, CommonArgs};
-use pk_cli_secrets::CredentialStore;
 use pk_cli_selfupdate::{SelfUpdateArgs, Updater};
 
-use client::{CodeChannel, LoginOutcome, Portal};
+use account::{named, Account};
+use auth::{PortalLoginArgs, StatusArgs};
 use commands::{api, bills, documents, misc, properties, summary, transactions, Ctx};
-use config::{
-    Config, DEVICE_TOKEN_ACCOUNT, KEYCHAIN_ACCOUNT, PENDING_SESSION_ACCOUNT, SESSION_ACCOUNT,
-};
+use config::{Config, Settings};
+use credentials::Store;
 use dates::RangeArgs;
 
-const BIN: &str = "rpmfl";
+/// The binary, its vault and its keychain service (`piekstra.rpmfl`).
+pub const BIN: &str = "rpmfl";
 const REPO: &str = "property-toolbelt/rpm-fl-cli";
 
 /// Real Property Management owner portal from the command line — properties,
 /// ledger, documents, and statements. Unofficial.
+///
+/// Each portal login is a profile, and every command that reads an account names one
+/// with `--profile <NAME>`.
 #[derive(Parser, Debug)]
 #[command(name = BIN, version, about, long_about = None)]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
+
+    #[command(flatten)]
+    profile: ProfileArg,
 
     /// Per-request timeout in seconds (default 45; `config set timeout_secs`
     /// makes a different budget stick).
@@ -58,6 +72,10 @@ enum Command {
     /// Portal login, session status, and credential management.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles, one for each portal login: list, add, rename, remove, adopt,
+    /// leftovers. `--profile` picks one for a command.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// Non-secret settings.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -95,7 +113,8 @@ enum Command {
     Forms,
     /// Raw portal API passthrough.
     Api(api::ApiArgs),
-    /// Serve read-only tools to Claude and other MCP clients.
+    /// Serve read-only tools to Claude and other MCP clients, for the login of
+    /// --profile (listing the tools needs none).
     ///
     /// Over stdio for Claude Code and Claude Desktop, or with --http on
     /// 127.0.0.1 for your own Cloudflare Worker (claude.ai on the web and
@@ -115,35 +134,21 @@ enum AuthCmd {
     Login(PortalLoginArgs),
     /// Report credential and session state (auth-status/v1).
     Status(StatusArgs),
+    /// Send the stored password once more, after a try that did not sign in stopped
+    /// every command from doing so (auth-retry/v1). Asks first.
+    Retry(RetryArgs),
     /// Clear the cached session; --forget also removes the stored password, device
-    /// token and `rpmfl mcp --http` bearer token.
+    /// token and parked login of this profile, and the `rpmfl mcp --http` bearer token.
     Logout(LogoutArgs),
-    /// Raw keychain write for rotation / headless setup.
+    /// Store the password without sending it (rotation / headless setup).
     SetCredential(SetCredentialArgs),
-}
-
-#[derive(clap::Args, Debug)]
-struct StatusArgs {
-    /// Prove the stored session still works by making one cheap portal read.
-    ///
-    /// Without this the answer is local-only: it reports whether a session is
-    /// *stored*, which stays "yes" long after the portal has expired it.
-    #[arg(long)]
-    verify: bool,
-}
-
-#[derive(clap::Args, Debug)]
-struct PortalLoginArgs {
-    #[command(flatten)]
-    base: LoginArgs,
-
-    /// How to receive the two-factor code.
-    #[arg(long, value_enum, default_value = "sms")]
-    channel: CodeChannel,
-
-    /// Two-factor code, when you already have one (skips the prompt).
-    #[arg(long, value_name = "CODE")]
-    code: Option<String>,
+    /// Read every keychain item this profile's commands can need, and say what the
+    /// keychain did (auth-key/v1). Run it at the screen after an update and answer each
+    /// dialog with Always Allow, so that none is left for a run nobody watches.
+    Key(KeyArgs),
+    /// Remove every entry of the vault and its key, of every profile, and the keychain
+    /// items from before profiles (auth-reset/v1): for a key that is lost.
+    Reset(ResetArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -152,7 +157,8 @@ enum ConfigCmd {
     Path,
     /// Show the effective configuration.
     Show,
-    /// Set a config key (base_url, username, timeout_secs).
+    /// Set a config key: timeout_secs for every profile, or base_url and username for
+    /// the one of --profile.
     Set { key: String, value: String },
     /// Remove a config key.
     Unset { key: String },
@@ -163,40 +169,52 @@ fn main() {
     if let Err(e) = run(&cli) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
+    if let Some(code) = EXIT_CODE.get() {
+        std::process::exit(*code);
+    }
 }
+
+/// The exit code of a command that printed its own failure (`auth key`), set before
+/// `run` returns, so it ends with every lock and guard dropped.
+static EXIT_CODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     // Before the config is read: listing the tools touches no file, and a bad
     // config must not stop the server from answering with a usable error.
     if let Command::Mcp(args) = &cli.command {
-        return pk_cli_mcp::run(args, mcp::tools(cli.timeout));
+        return pk_cli_mcp::run(args, mcp::tools(cli.profile.profile.clone(), cli.timeout)?);
     }
-    let store = ConfigStore::new(BIN);
-    let creds = CredentialStore::for_binary(BIN);
-    let mut cfg: Config = store.load()?;
-    if let Some(secs) = cli.timeout {
-        cfg.timeout_secs = Some(secs);
+    let config = ConfigStore::new(BIN);
+    let common = &cli.common;
+    if let (Some(_), Some(command)) = (&cli.profile.profile, profile_free(&cli.command)) {
+        return Err(CliError::Usage(format!(
+            "`{BIN} {command}` acts on no profile, so it takes no --profile"
+        )));
     }
-    let ctx = Ctx {
-        common: &cli.common,
-        cfg: &cfg,
-        creds: &creds,
-    };
-
+    let read = |command: &dyn Fn(&Ctx) -> Result<(), CliError>| as_profile(cli, &config, command);
     match &cli.command {
-        Command::Auth(cmd) => auth(cli, cmd, &store, &creds, &cfg),
-        Command::Config(cmd) => config_cmd(cli, cmd, &store),
-        Command::Summary(range) => summary::run(&ctx, range),
-        Command::Properties(cmd) => properties::run(&ctx, cmd),
-        Command::Ownerships => misc::ownerships(&ctx),
-        Command::Transactions(cmd) => transactions::run(&ctx, cmd),
-        Command::Charges(range) => misc::charges(&ctx, range),
-        Command::Bills(cmd) => bills::run(&ctx, cmd),
-        Command::Documents(cmd) => documents::run(&ctx, cmd),
-        Command::Statements { limit } => misc::statements(&ctx, *limit),
-        Command::Approvals { page } => misc::approvals(&ctx, *page),
-        Command::Forms => misc::forms(&ctx),
-        Command::Api(args) => api::run(&ctx, args),
+        Command::Auth(AuthCmd::Reset(args)) => reset(common, args, &config),
+        Command::Auth(cmd) => read(&|ctx| auth_cmd(ctx, cmd)),
+        Command::Profiles(cmd) => pk_cli_config::profile::command::run(
+            cmd,
+            &profiles::Host {
+                config: &config,
+                store: &Store::open()?,
+            },
+            common,
+        ),
+        Command::Config(cmd) => config_cmd(cli, cmd, &config),
+        Command::Summary(range) => read(&|ctx| summary::run(ctx, range)),
+        Command::Properties(cmd) => read(&|ctx| properties::run(ctx, cmd)),
+        Command::Ownerships => read(&misc::ownerships),
+        Command::Transactions(cmd) => read(&|ctx| transactions::run(ctx, cmd)),
+        Command::Charges(range) => read(&|ctx| misc::charges(ctx, range)),
+        Command::Bills(cmd) => read(&|ctx| bills::run(ctx, cmd)),
+        Command::Documents(cmd) => read(&|ctx| documents::run(ctx, cmd)),
+        Command::Statements { limit } => read(&|ctx| misc::statements(ctx, *limit)),
+        Command::Approvals { page } => read(&|ctx| misc::approvals(ctx, *page)),
+        Command::Forms => read(&misc::forms),
+        Command::Api(args) => read(&|ctx| api::run(ctx, args)),
         Command::Mcp(_) => unreachable!("served before the config is read"),
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
@@ -206,8 +224,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         .run_noting(
             args,
-            cli.common.json,
-            cli.common.quiet,
+            common.json,
+            common.quiet,
             &pk_cli_mcp::restart_note(BIN),
         ),
         Command::Completions { shell } => {
@@ -222,9 +240,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 AuthInfo {
                     required: true,
                     method: "password".into(),
-                    login_hint: Some(format!("{BIN} auth login")),
+                    login_hint: Some(format!("{BIN} auth login --profile <NAME>")),
                 },
                 &[
+                    "profiles",
                     "summary",
                     "properties",
                     "ownerships",
@@ -246,268 +265,85 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
-fn auth(
+/// The command, when it acts on no profile and so refuses `--profile`. `config set|unset
+/// timeout_secs` refuses it in [`change`].
+fn profile_free(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Profiles(_) => Some("profiles"),
+        Command::SelfUpdate(_) => Some("self-update"),
+        Command::Completions { .. } => Some("completions"),
+        Command::Info => Some("info"),
+        Command::Auth(AuthCmd::Reset(_)) => Some("auth reset"),
+        Command::Config(ConfigCmd::Path) => Some("config path"),
+        _ => None,
+    }
+}
+
+/// Run `command` for the account of `--profile`, which must be given and configured: the
+/// first thing of every command that touches an account, before the keychain is read.
+fn as_profile(
     cli: &Cli,
-    cmd: &AuthCmd,
-    store: &ConfigStore,
-    creds: &CredentialStore,
-    cfg: &Config,
+    config: &ConfigStore,
+    command: &dyn Fn(&Ctx) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
+    let mut cfg: Config = config.load()?;
+    if let Some(secs) = cli.timeout {
+        cfg.timeout_secs = Some(secs);
+    }
+    let name = cli.profile.require(&cfg.profiles, BIN)?;
+    let stored = cfg.profiles.stored(&name)?;
+    // A profile with no host is exit 2, before any key is read.
+    cfg.base_url(&stored)?;
+    let store = Store::open()?;
+    let account = Account::new(
+        &store,
+        config,
+        &cfg,
+        stored,
+        cli.common.verbose,
+        cli.common.quiet,
+    )?;
+    command(&Ctx {
+        common: &cli.common,
+        account: &account,
+    })
+    .map_err(|e| named(e, &name))
+}
+
+fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
+    let (common, account) = (ctx.common, ctx.account);
     match cmd {
-        AuthCmd::Login(args) => login(cli, args, creds, cfg),
-        AuthCmd::Status(args) => {
-            // Even these local reads can block for minutes: macOS parks the
-            // process inside `securityd` while a keychain permission dialog
-            // waits for a click. Name that wait instead of sitting silent.
-            let (has_password, has_session) =
-                diag::keychain(cli.common.quiet, || -> Result<_, CliError> {
-                    Ok((
-                        creds.get(KEYCHAIN_ACCOUNT)?.is_some(),
-                        creds.get(SESSION_ACCOUNT)?.is_some(),
-                    ))
-                })?;
-
-            // A stored session is necessary but not sufficient: the portal
-            // expires sessions server-side, and nothing local reflects that.
-            // Reporting "authenticated" from mere presence means this command
-            // answers "yes" while every read returns 401 — so --verify spends
-            // one cheap read to give a truthful answer.
-            // `session_valid` stays `None` unless we actually checked, so the
-            // DTO omits it rather than asserting something unverified (SPEC
-            // §1.4: omit, don't null).
-            let (authenticated, session_valid, note) = if !args.verify || !has_session {
-                (has_session, None, None)
-            } else {
-                match diag::keychain(cli.common.quiet, || Portal::from_cached_session(cfg, creds))
-                    .map(|p| p.with_diagnostics(cli.common.verbose, cli.common.quiet))
-                    .and_then(|p| p.get("/oportal/api/owner_ownerships", &[]))
-                {
-                    Ok(_) => (
-                        true,
-                        Some(true),
-                        Some("session verified against the portal"),
-                    ),
-                    Err(CliError::Auth(_)) => (
-                        false,
-                        Some(false),
-                        Some("stored session rejected — run `rpmfl auth login`"),
-                    ),
-                    // A network failure says nothing about the credential;
-                    // don't claim the session is dead on its account.
-                    Err(e) => return Err(e),
-                }
-            };
-
-            let mut status =
-                AuthStatus::new(true, authenticated, pk_cli_auth::AuthMethod::Password);
-            status.username = cfg.username();
-            status.credential_in_keychain = Some(has_password);
-            status.session_valid = session_valid;
-            status.authenticated = authenticated;
-            status.emit(cli.common.json);
-            if let Some(note) = note {
-                if !cli.common.quiet {
-                    eprintln!("{note}");
-                }
-            }
-            // Exit 3 when asked to verify and the session is dead, so scripts
-            // can gate on `rpmfl auth status --verify` succeeding.
-            //
-            // Exiting here rather than returning an error is deliberate: the
-            // status DTO has already gone to stdout, and returning would make
-            // `output::fail` print a second JSON document after it, leaving
-            // `--json` output unparseable.
-            if args.verify && !authenticated {
-                std::process::exit(CliError::Auth(String::new()).exit_code());
+        AuthCmd::Login(args) => auth::login(common, args, account),
+        AuthCmd::Status(args) => auth::status(common, args, account),
+        AuthCmd::Retry(args) => auth::retry(common, args, account),
+        AuthCmd::Logout(args) => auth::logout(common, args, account),
+        AuthCmd::SetCredential(args) => auth::set_credential(common, args, account),
+        AuthCmd::Key(args) => {
+            let keys = account.store.check_keys(&account.profile, args)?;
+            // The document is out; an error returned would print another. `main` exits
+            // with this code once every lock and guard here is dropped.
+            if let code @ 1.. = keys.emit(common.json) {
+                let _ = EXIT_CODE.set(code);
             }
             Ok(())
         }
-        AuthCmd::Logout(args) => {
-            let session = creds.delete(SESSION_ACCOUNT).map(drop);
-            // Drop any half-finished login too, so `logout` really does leave
-            // nothing session-shaped behind.
-            let pending = creds.delete(PENDING_SESSION_ACCOUNT).map(drop);
-            if args.forget {
-                let password = creds.delete(KEYCHAIN_ACCOUNT).map(drop);
-                let device = creds.delete(DEVICE_TOKEN_ACCOUNT).map(drop);
-                let token = creds.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT);
-                let config = store.clear().map(drop);
-                let quiet = cli.common.quiet;
-                let removed = finish_forget(
-                    vec![
-                        ("the session", session),
-                        ("a half-finished login", pending),
-                        ("the password", password),
-                        ("the device token", device),
-                        ("the config", config),
-                    ],
-                    token,
-                    quiet,
-                )?;
-                if !quiet {
-                    eprintln!("{}", forget_line("password, device token", removed));
-                }
-            } else {
-                session?;
-                pending?;
-                if !cli.common.quiet {
-                    eprintln!("session cleared (password kept; use --forget to remove it)");
-                }
-            }
-            Ok(())
-        }
-        AuthCmd::SetCredential(args) => {
-            if creds.get(KEYCHAIN_ACCOUNT)?.is_some() && !args.overwrite {
-                return Err(CliError::Usage(
-                    "a password is already stored; pass --overwrite to replace it".into(),
-                ));
-            }
-            let secret = args.source.read(None)?;
-            creds.set(KEYCHAIN_ACCOUNT, &secret)?;
-            if !cli.common.quiet {
-                eprintln!("password stored in the OS keychain ({})", creds.service());
-            }
-            Ok(())
-        }
+        AuthCmd::Reset(_) => unreachable!("needs no profile"),
     }
 }
 
-/// Full portal login: password, then the two-factor dance when the portal
-/// doesn't recognize this client. The resulting session cookie is what every
-/// later command rides on.
-fn login(
-    cli: &Cli,
-    args: &PortalLoginArgs,
-    creds: &CredentialStore,
-    cfg: &Config,
-) -> Result<(), CliError> {
-    let email = cfg.username().ok_or_else(|| {
-        CliError::Usage(
-            "no portal email configured — run `rpmfl config set username <you@example.com>`".into(),
+/// `auth reset`: for a vault whose key is lost, so no profile is asked for.
+fn reset(common: &CommonArgs, args: &ResetArgs, config: &ConfigStore) -> Result<(), CliError> {
+    let store = Store::open()?;
+    let profiles = || Ok(config.load::<Config>()?.profiles);
+    let items = || store.delete_items();
+    Reset::new(BIN, "the portal", &store.vault, &store.lock)
+        .profiles(&profiles)
+        .also(
+            "the keychain items of the sign-in from before profiles: store its password again \
+             with `rpmfl auth login --overwrite --profile <NAME>`",
+            &items,
         )
-    })?;
-    // Before the keychain: this reads, and can overwrite, the stored password.
-    pk_cli_core::transport::require_secure_url(&cfg.base_url()?)?;
-
-    // A code supplied on the command line belongs to the login that requested
-    // it, so resume that parked session rather than starting a fresh one.
-    if let (Some(code), Some(pending)) = (&args.code, creds.get(PENDING_SESSION_ACCOUNT)?) {
-        let portal = Portal::new(cfg.base_url()?, cfg.timeout())?;
-        portal.seed_session(pending.expose());
-        match portal.verify_code(code.trim()) {
-            Ok(()) => {
-                creds.delete(PENDING_SESSION_ACCOUNT)?;
-                if !cli.common.quiet {
-                    eprintln!("two-factor verified");
-                }
-                return finish_login(cli, &portal, creds);
-            }
-            Err(e) => {
-                // The parked session is spent either way; drop it so the next
-                // attempt starts clean instead of replaying a dead one.
-                creds.delete(PENDING_SESSION_ACCOUNT)?;
-                return Err(e);
-            }
-        }
-    }
-
-    // Take the password from the keychain, falling back to the standard
-    // ingestion flags so a first run can supply it inline.
-    let password = match creds.get(KEYCHAIN_ACCOUNT)? {
-        Some(p) if !args.base.overwrite => p,
-        _ => {
-            let prompt = if args.base.non_interactive {
-                None
-            } else {
-                Some("Portal password")
-            };
-            let secret = args.base.source.read(prompt)?;
-            creds.set(KEYCHAIN_ACCOUNT, &secret)?;
-            secret
-        }
-    };
-
-    let portal = Portal::new(cfg.base_url()?, cfg.timeout())?;
-    if let Some(token) = creds.get(DEVICE_TOKEN_ACCOUNT)? {
-        // Replayed on the chance this account skips fingerprint binding.
-        portal.seed_device_token(token.expose());
-    }
-
-    match portal.login(&email, &password)? {
-        LoginOutcome::Authenticated => {
-            if !cli.common.quiet {
-                eprintln!("logged in (device recognized — no code needed)");
-            }
-        }
-        LoginOutcome::TwoFactorRequired => {
-            let code = match &args.code {
-                Some(c) => c.clone(),
-                None => {
-                    let dest = portal.send_code(args.channel)?;
-                    let where_to = dest
-                        .map(|d| format!(" to the number ending in {d}"))
-                        .unwrap_or_default();
-                    if !cli.common.interactive() {
-                        // No TTY to prompt on (a script, CI, or an editor's
-                        // shell). Park the session that owns this code so the
-                        // follow-up `--code` run resumes it instead of asking
-                        // the portal to honor a code it never issued.
-                        if let Some(s) = portal.session_cookie() {
-                            creds.set(PENDING_SESSION_ACCOUNT, &s)?;
-                        }
-                        return Err(CliError::Auth(format!(
-                            "a verification code was sent{where_to} — \
-                             re-run with `rpmfl auth login --code <CODE>`"
-                        )));
-                    }
-                    eprintln!("A verification code was sent{where_to}.");
-                    prompt_line("Verification code: ")?
-                }
-            };
-            portal.verify_code(code.trim())?;
-            if !cli.common.quiet {
-                eprintln!("two-factor verified");
-            }
-        }
-    }
-
-    finish_login(cli, &portal, creds)
-}
-
-/// Prove a freshly authenticated session works, then cache it.
-///
-/// The read happens *before* the write so a login that authenticated but
-/// can't fetch anything leaves no broken session behind — and so the cookie
-/// we store is the one that survived that read, since the portal may rotate
-/// it mid-flight.
-fn finish_login(cli: &Cli, portal: &Portal, creds: &CredentialStore) -> Result<(), CliError> {
-    portal.get("/oportal/api/owner_ownerships", &[])?;
-
-    let session = portal.session_cookie().ok_or_else(|| {
-        CliError::Upstream("login succeeded but the portal issued no session cookie".into())
-    })?;
-    creds.set(SESSION_ACCOUNT, &session)?;
-    if let Some(token) = portal.device_token() {
-        creds.set(DEVICE_TOKEN_ACCOUNT, &token)?;
-    }
-    if !cli.common.quiet {
-        eprintln!("session cached in the OS keychain ({})", creds.service());
-    }
-    Ok(())
-}
-
-/// Read one line from stdin (for the 2FA code, which isn't a secret worth
-/// hiding — it's single-use and expires in minutes).
-fn prompt_line(label: &str) -> Result<String, CliError> {
-    use std::io::{BufRead, Write};
-    eprint!("{label}");
-    std::io::stderr().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| CliError::Other(format!("reading input: {e}")))?;
-    Ok(line.trim().to_string())
+        .run(args, common)
 }
 
 fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), CliError> {
@@ -518,7 +354,20 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
         }
         ConfigCmd::Show => {
             let cfg: Config = store.load()?;
-            let v = serde_json::to_value(&cfg).unwrap_or_default();
+            let v = match &cli.profile.profile {
+                None => serde_json::to_value(&cfg).unwrap_or_default(),
+                Some(_) => {
+                    let name = cli.profile.require(&cfg.profiles, BIN)?;
+                    let stored = cfg.profiles.stored(&name)?;
+                    let settings = cfg.settings_of(&stored)?;
+                    serde_json::json!({
+                        "profile": name.as_str(),
+                        "base_url": settings.base_url,
+                        "username": settings.username,
+                        "timeout_secs": cfg.timeout_secs,
+                    })
+                }
+            };
             if cli.common.json {
                 output::json(&v);
             } else {
@@ -526,36 +375,80 @@ fn config_cmd(cli: &Cli, cmd: &ConfigCmd, store: &ConfigStore) -> Result<(), Cli
             }
             Ok(())
         }
-        ConfigCmd::Set { key, value } => {
-            let mut cfg: Config = store.load()?;
-            match key.as_str() {
-                "base_url" => cfg.base_url = Some(value.clone()),
-                "username" => cfg.username = Some(value.clone()),
-                "timeout_secs" => {
-                    let secs: u64 = value.parse().map_err(|_| {
+        ConfigCmd::Set { key, value } => change(cli, store, key, Some(value)),
+        ConfigCmd::Unset { key } => change(cli, store, key, None),
+    }
+}
+
+/// `config set` and `config unset`: one locked read, change and write.
+fn change(
+    cli: &Cli,
+    store: &ConfigStore,
+    key: &str,
+    value: Option<&String>,
+) -> Result<(), CliError> {
+    let text = || value.cloned();
+    match key {
+        "timeout_secs" => {
+            if cli.profile.profile.is_some() {
+                return Err(CliError::Usage(
+                    "`timeout_secs` is shared by every profile, so it takes no --profile".into(),
+                ));
+            }
+            let secs = match value {
+                Some(v) => {
+                    let secs: u64 = v.parse().map_err(|_| {
                         CliError::Usage(format!(
-                            "timeout_secs must be a positive integer, got {value:?}"
+                            "timeout_secs must be a positive integer, got {v:?}"
                         ))
                     })?;
                     if secs == 0 {
                         return Err(CliError::Usage("timeout_secs must be at least 1".into()));
                     }
-                    cfg.timeout_secs = Some(secs);
+                    Some(secs)
                 }
-                other => return Err(unknown_key(other)),
-            }
-            store.save(&cfg)
+                None => None,
+            };
+            store.update(|cfg: &mut Config| {
+                cfg.timeout_secs = secs;
+                Ok(())
+            })
         }
-        ConfigCmd::Unset { key } => {
-            let mut cfg: Config = store.load()?;
-            match key.as_str() {
-                "base_url" => cfg.base_url = None,
-                "username" => cfg.username = None,
-                "timeout_secs" => cfg.timeout_secs = None,
-                other => return Err(unknown_key(other)),
+        "base_url" | "username" => {
+            if let (Some(url), "base_url") = (value, key) {
+                pk_cli_core::transport::require_secure_url(url)?;
             }
-            store.save(&cfg)
+            {
+                // A sign-in from before profiles says whose it is, and which host it is
+                // for, only by the name and the host that change.
+                as_profile(cli, store, &|ctx| ctx.account.record_owner()).or_else(|e| {
+                    // A profile with no host yet has no sign-in to record.
+                    match e.exit_code() {
+                        2 if e.to_string().contains("no portal host") => Ok(()),
+                        _ => Err(e),
+                    }
+                })?;
+            }
+            store.update(|cfg: &mut Config| {
+                let name = cli.profile.require(&cfg.profiles, BIN)?;
+                let adopted = cfg.profiles.legacy_credential(&name).is_some();
+                let mut settings: Settings = cfg.profiles.settings(&name)?;
+                match key {
+                    "base_url" => settings.base_url = text(),
+                    _ => settings.username = text(),
+                }
+                cfg.profiles.set_settings(&name, &settings)?;
+                // The release before profiles reads the same sign-in with these.
+                if adopted {
+                    match key {
+                        "base_url" => cfg.base_url = text(),
+                        _ => cfg.username = text(),
+                    }
+                }
+                Ok(())
+            })
         }
+        other => Err(unknown_key(other)),
     }
 }
 
@@ -564,120 +457,4 @@ fn unknown_key(key: &str) -> CliError {
         "unknown config key `{key}` (known: {})",
         config::KNOWN_KEYS.join(", ")
     ))
-}
-
-/// The end of `auth logout --forget`. Every step has been attempted, and every failure is reported
-/// here: none hides another, or the note that a removed connector token still needs, since a rerun
-/// finds no item.
-fn finish_forget(
-    steps: Vec<(&str, Result<(), CliError>)>,
-    token: Result<bool, CliError>,
-    quiet: bool,
-) -> Result<bool, CliError> {
-    let removed = matches!(token, Ok(true));
-    if removed && !quiet {
-        eprintln!("{}", pk_cli_mcp::stop_note("rpmfl"));
-    }
-    let failed: Vec<(&str, CliError)> = steps
-        .into_iter()
-        .chain([("the `mcp --http` token", token.map(drop))])
-        .filter_map(|(what, result)| result.err().map(|e| (what, e)))
-        .collect();
-    if failed.is_empty() {
-        return Ok(removed);
-    }
-    // A config that could not be cleared is not a keychain failure.
-    let keychain = failed
-        .iter()
-        .all(|(_, e)| matches!(e.base(), CliError::Keychain(_)));
-    let causes: Vec<String> = failed
-        .iter()
-        .map(|(what, e)| format!("{what} ({})", e.message()))
-        .collect();
-    let message = format!(
-        "could not remove {}; run `rpmfl auth logout --forget` again",
-        causes.join(", ")
-    );
-    Err(if keychain {
-        CliError::Keychain(message)
-    } else {
-        CliError::Other(message)
-    })
-}
-
-/// The line of a finished forget. The keychain's token is only one place a server finds one, so
-/// this claims no more than what went.
-fn forget_line(cleared: &str, token_removed: bool) -> String {
-    if token_removed {
-        format!(
-            "session cleared; {cleared} and `mcp --http` token removed. A connector still in use \
-             needs `rpmfl mcp --new-token`."
-        )
-    } else {
-        format!(
-            "session cleared; {cleared} removed. The keychain held no `mcp --http` token. A \
-             running `rpmfl mcp --http` with one in $RPMFL_MCP_TOKEN keeps accepting it until it stops: stop \
-             it, and unset that variable."
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_forget_that_could_not_remove_the_connector_token_says_so() {
-        let denied = Err(CliError::Keychain("denied".into()));
-        let says = finish_forget(vec![("the session", Ok(()))], denied, true)
-            .unwrap_err()
-            .to_string();
-        assert!(says.contains("`mcp --http` token"), "{says}");
-        assert!(says.contains("denied"), "{says}");
-        assert!(says.contains("`rpmfl auth logout --forget`"), "{says}");
-    }
-
-    #[test]
-    fn no_failure_of_a_forget_hides_another() {
-        let says = finish_forget(
-            vec![
-                ("the session", Err(CliError::Keychain("locked".into()))),
-                ("the config", Err(CliError::Other("read-only".into()))),
-            ],
-            Err(CliError::Keychain("denied".into())),
-            true,
-        )
-        .unwrap_err()
-        .to_string();
-        for cause in ["locked", "read-only", "denied"] {
-            assert!(says.contains(cause), "{says}");
-        }
-    }
-
-    #[test]
-    fn a_config_that_could_not_be_cleared_is_not_called_a_keychain_failure() {
-        let e = finish_forget(
-            vec![("the config", Err(CliError::Other("read-only".into())))],
-            Ok(false),
-            true,
-        )
-        .unwrap_err();
-        assert!(matches!(e, CliError::Other(_)), "{e}");
-    }
-
-    #[test]
-    fn a_forget_claims_only_the_token_it_removed() {
-        let gone = forget_line("password", true);
-        assert!(gone.contains("`mcp --http` token removed"), "{gone}");
-        let none = forget_line("password", false);
-        assert!(!none.contains("token removed"), "{none}");
-        assert!(none.contains("held no `mcp --http` token"), "{none}");
-        assert!(none.contains("$RPMFL_MCP_TOKEN"), "{none}");
-    }
-
-    #[test]
-    fn a_forget_with_a_token_or_without_one_finishes() {
-        assert!(finish_forget(vec![("the session", Ok(()))], Ok(true), true).is_ok());
-        assert!(finish_forget(vec![("the session", Ok(()))], Ok(false), false).is_ok());
-    }
 }

@@ -24,19 +24,21 @@
 //! headers are reproduced — that is a different thing, and conflating the two
 //! is what made this look impossible at first.)
 //!
-//! So the CLI caches the session cookie in the OS keychain for fast reads, and
-//! keeps the device token so a lapsed session usually renews without a code.
+//! So the CLI keeps each profile's session cookie for fast reads, and keeps the
+//! device token so a later sign-in usually needs no code. This module stores
+//! nothing itself: `crate::account` keeps the sign-in and is the one place that
+//! sends a stored password; [`Portal::login`] says what an answer means of it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pk_cli_auth::password_guard::{Unsigned, Why};
 use pk_cli_core::transport::{require_secure_url, same_host_redirects, secure_redirects};
 use pk_cli_core::CliError;
-use pk_cli_secrets::{CredentialStore, Secret};
+use pk_cli_secrets::Secret;
 use reqwest::cookie::CookieStore;
 use serde_json::Value;
 
-use crate::config::{Config, DEVICE_TOKEN_ACCOUNT, SESSION_ACCOUNT};
 use crate::diag;
 
 /// A recent desktop Chrome UA. The portal's edge rejects obviously-bot clients.
@@ -88,20 +90,13 @@ pub struct Portal {
     timeout: Duration,
     jar: Arc<reqwest::cookie::Jar>,
     base: String,
-    /// Keychain write-back for a rotated session cookie. Rails re-issues
-    /// `_oportal_session` as it pleases; if we kept replaying the value we
-    /// were seeded with, the cached session would go stale even though the
-    /// portal handed us a live one on the previous call.
-    sync: Option<SessionSync>,
     /// Emit one line per request to stderr (`-v`): path, status, elapsed.
     verbose: bool,
     /// Suppress stall notes (`-q`).
     quiet: bool,
-}
-
-struct SessionSync {
-    creds: CredentialStore,
-    last: std::cell::RefCell<String>,
+    /// Whether the last read was answered as a signed-in one: a 2xx with JSON, not a
+    /// redirect to the login or code page. Only then is the cookie in the jar a session.
+    read_signed_in: std::cell::Cell<bool>,
 }
 
 impl Portal {
@@ -120,10 +115,16 @@ impl Portal {
             timeout,
             jar,
             base,
-            sync: None,
             verbose: false,
             quiet: false,
+            read_signed_in: std::cell::Cell::new(false),
         })
+    }
+
+    /// Whether the last read was answered as a signed-in one, so the session cookie the
+    /// jar holds now is one to keep.
+    pub fn read_signed_in(&self) -> bool {
+        self.read_signed_in.get()
     }
 
     /// Wire in the family diagnostics flags. Verbose output goes to stderr
@@ -134,52 +135,21 @@ impl Portal {
         self
     }
 
-    /// Replay a cached session (and device token) from the keychain. The
-    /// session is *not* verified here; the first API call surfaces expiry.
-    ///
-    /// The returned client writes a rotated session cookie back to the
-    /// keychain, so a long-lived login survives the portal re-issuing it.
-    pub fn from_cached_session(cfg: &Config, creds: &CredentialStore) -> Result<Self, CliError> {
-        // Resolve the host before touching the keychain (SPEC §1.5): on a
-        // fresh install both are missing, and "configure a portal host" is the
-        // step the user has to take first. Reading the keychain first reports
-        // "no session stored — run auth login", which sends them down a path
-        // that cannot succeed yet.
-        let mut portal = Portal::new(cfg.base_url()?, cfg.timeout())?;
-        let session = creds.get(SESSION_ACCOUNT)?.ok_or_else(|| {
-            CliError::Auth("no portal session stored — run `rpmfl auth login`".into())
-        })?;
-        portal.seed_cookie(SESSION_COOKIE, session.expose());
-        if let Some(token) = creds.get(DEVICE_TOKEN_ACCOUNT)? {
-            portal.seed_cookie(DEVICE_COOKIE, token.expose());
+    /// A client with a kept session cookie, and the device token when there is one.
+    /// The session is *not* verified here; the first API call surfaces expiry. The
+    /// caller keeps a cookie the portal rotates ([`Portal::session_cookie`]).
+    pub fn with_session(
+        base: impl Into<String>,
+        timeout: Duration,
+        session: &str,
+        device: Option<&str>,
+    ) -> Result<Self, CliError> {
+        let portal = Portal::new(base, timeout)?;
+        portal.seed_cookie(SESSION_COOKIE, session);
+        if let Some(token) = device {
+            portal.seed_cookie(DEVICE_COOKIE, token);
         }
-        portal.sync = Some(SessionSync {
-            creds: CredentialStore::new(creds.service()),
-            last: std::cell::RefCell::new(session.expose().to_string()),
-        });
         Ok(portal)
-    }
-
-    /// Persist the session cookie if the portal rotated it. Best-effort: a
-    /// keychain hiccup must not fail a read that already succeeded.
-    fn sync_session(&self) {
-        let Some(sync) = &self.sync else { return };
-        let Some(current) = self.cookie(SESSION_COOKIE) else {
-            return;
-        };
-        if *sync.last.borrow() == current {
-            return;
-        }
-        // Best-effort, but not silently slow: a write to an item whose ACL
-        // doesn't cover this binary blocks on the same permission dialog as
-        // the reads do.
-        let stored = diag::keychain(self.quiet, || {
-            sync.creds
-                .set(SESSION_ACCOUNT, &Secret::new(current.clone()))
-        });
-        if stored.is_ok() {
-            *sync.last.borrow_mut() = current;
-        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -199,9 +169,16 @@ impl Portal {
     }
 
     /// Inject a cookie into the jar for the portal's host.
+    /// Put a cookie of this portal into the jar. `Secure` on https, so it never leaves
+    /// over plain http; an http base is this machine alone ([`require_secure_url`]),
+    /// where a cookie marked so would not be sent at all.
     fn seed_cookie(&self, name: &str, value: &str) {
+        let secure = match self.base.starts_with("https://") {
+            true => "; Secure",
+            false => "",
+        };
         self.jar
-            .add_cookie_str(&format!("{name}={value}; Path=/; Secure"), &self.base_url());
+            .add_cookie_str(&format!("{name}={value}; Path=/{secure}"), &self.base_url());
     }
 
     /// Read a cookie value back out of the jar.
@@ -290,7 +267,21 @@ impl Portal {
         referer: &str,
         fields: &[(&str, String)],
     ) -> Result<(String, String), CliError> {
-        let resp = http_client(&self.jar, self.timeout, same_host_redirects())?
+        self.post_form_sent(path, referer, fields)
+            .map(|(url, _, body)| (url, body))
+            .map_err(|(e, _)| e)
+    }
+
+    /// [`post_form`](Self::post_form) with the final status, saying with an error
+    /// whether the request reached the portal: `false` for no connection.
+    fn post_form_sent(
+        &self,
+        path: &str,
+        referer: &str,
+        fields: &[(&str, String)],
+    ) -> Result<(String, u16, String), (CliError, bool)> {
+        let resp = http_client(&self.jar, self.timeout, same_host_redirects())
+            .map_err(|e| (e, false))?
             .post(self.url(path))
             .header("Origin", self.base.trim_end_matches('/'))
             .header("Referer", self.url(referer))
@@ -300,53 +291,86 @@ impl Portal {
             )
             .form(fields)
             .send()
-            .map_err(|e| upstream(&format!("POST {path} failed"), e))?;
+            .map_err(|e| {
+                let reached = !(e.is_connect() || e.is_builder());
+                (upstream(&format!("POST {path} failed"), e), reached)
+            })?;
         let url = resp.url().to_string();
+        let status = resp.status().as_u16();
         let body = resp
             .text()
-            .map_err(|e| upstream(&format!("reading {path}"), e))?;
-        Ok((url, body))
+            .map_err(|e| (upstream(&format!("reading {path}"), e), true))?;
+        Ok((url, status, body))
     }
 
-    /// Submit the password login form.
-    pub fn login(&self, email: &str, password: &Secret) -> Result<LoginOutcome, CliError> {
-        let (_, html) = self.get_html(LOGIN_PATH)?;
+    /// Submit the password login form, once, and say what the answer means of the
+    /// password ([`Unsigned`]):
+    ///
+    /// - the login page again saying the email or password is invalid: refused, or
+    ///   locked when it says so;
+    /// - the two-factor page: taken, a code is wanted;
+    /// - no connection, no CSRF token, or 400, 403, 404, 429, 502, 503, 504: not tried;
+    /// - sent with no answer, or another error status: unknown.
+    pub fn login(&self, email: &str, password: &Secret) -> Result<LoginOutcome, Unsigned> {
+        let (_, html) = self.get_html(LOGIN_PATH).map_err(Unsigned::untried)?;
         let token = csrf_token(&html).ok_or_else(|| {
-            CliError::Upstream("login page had no CSRF token — portal markup changed?".into())
+            Unsigned::untried(CliError::Upstream(
+                "login page had no CSRF token — portal markup changed?".into(),
+            ))
         })?;
-        let (url, body) = self.post_form(
-            LOGIN_PATH,
-            LOGIN_PATH,
-            &[
-                ("authenticity_token", token),
-                ("require_reverification", "true".into()),
-                ("user[email]", email.to_string()),
-                ("user[password]", password.expose().to_string()),
-                ("commit", "Log in".into()),
-            ],
-        )?;
+        let unknown = |e: CliError| {
+            let why = Why::OutcomeUnknown;
+            Unsigned::because(why, e.because(why.reason()))
+        };
+        let (url, status, body) = self
+            .post_form_sent(
+                LOGIN_PATH,
+                LOGIN_PATH,
+                &[
+                    ("authenticity_token", token),
+                    ("require_reverification", "true".into()),
+                    ("user[email]", email.to_string()),
+                    ("user[password]", password.expose().to_string()),
+                    ("commit", "Log in".into()),
+                ],
+            )
+            .map_err(|(e, reached)| match reached {
+                true => unknown(e),
+                false => Unsigned::untried(e),
+            })?;
+        if status >= 400 {
+            let e = CliError::Upstream(format!("the login answered HTTP {status}"));
+            return Err(match status {
+                400 | 403 | 404 | 429 | 502 | 503 | 504 => Unsigned::untried(e),
+                _ => unknown(e),
+            });
+        }
 
         // Check the flash before the URL: the portal can bounce a *rejected*
         // login to the two-factor page anyway, so landing there is not by
         // itself proof the password was accepted. Reading the URL first made
         // a bad password look like a device challenge, and the CLI went on to
         // ask for a code that could never be sent.
-        if rejected_credentials(&body) {
-            return Err(CliError::Auth(
-                "the portal rejected your email or password — verify them by signing in at the \
-                 portal in a browser, then re-store with \
-                 `rpmfl auth set-credential --stdin --overwrite`"
-                    .into(),
+        let shown = visible_text(&body, usize::MAX);
+        if rejected_credentials(&shown) || url.contains("/users/log_in") {
+            let why = match says_locked(&shown) {
+                true => Why::Locked,
+                false => Why::Refused,
+            };
+            let said = match rejected_credentials(&shown) {
+                true => "the portal rejected the email or password".to_string(),
+                false => format!(
+                    "login did not complete — the portal said: {:?}",
+                    visible_text(&body, 160)
+                ),
+            };
+            return Err(Unsigned::because(
+                why,
+                CliError::Auth(said).because(why.reason()),
             ));
         }
         if url.contains("/users/two_factor") {
             return Ok(LoginOutcome::TwoFactorRequired);
-        }
-        if url.contains("/users/log_in") {
-            return Err(CliError::Auth(format!(
-                "login did not complete — the portal said: {:?}",
-                visible_text(&body, 160)
-            )));
         }
         Ok(LoginOutcome::Authenticated)
     }
@@ -455,7 +479,7 @@ impl Portal {
                 )
             };
             return Err(CliError::Auth(format!(
-                "{hint} — run `rpmfl auth login` again"
+                "{hint} — run `rpmfl auth login --profile <NAME>` again"
             )));
         }
         Ok(())
@@ -486,11 +510,9 @@ impl Portal {
                 started.elapsed().as_secs_f32()
             );
         }
-        let out = self.handle(resp, path);
-        if out.is_ok() {
-            self.sync_session();
-        }
-        out
+        let read = self.handle(resp, path);
+        self.read_signed_in.set(read.is_ok());
+        read
     }
 
     /// Map the portal's responses onto the family exit codes.
@@ -503,12 +525,12 @@ impl Portal {
         let final_url = resp.url().to_string();
         if final_url.contains("/users/log_in") || final_url.contains("/users/two_factor") {
             return Err(CliError::Auth(
-                "portal session expired — run `rpmfl auth login`".into(),
+                "portal session expired — run `rpmfl auth login --profile <NAME>`".into(),
             ));
         }
         if matches!(status.as_u16(), 401 | 403) {
             return Err(CliError::Auth(format!(
-                "portal returned {} for {path} — run `rpmfl auth login`",
+                "portal returned {} for {path} — run `rpmfl auth login --profile <NAME>`",
                 status.as_u16()
             )));
         }
@@ -532,7 +554,7 @@ impl Portal {
             if text.trim_start().starts_with('<') {
                 // HTML where JSON was expected means we were served a login page.
                 CliError::Auth(
-                    "portal returned HTML instead of JSON (session expired) — run `rpmfl auth login`"
+                    "portal returned HTML instead of JSON (session expired) — run `rpmfl auth login --profile <NAME>`"
                         .into(),
                 )
             } else {
@@ -654,7 +676,17 @@ fn last_four(number: &str) -> Option<String> {
     (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
 }
 
-/// Does this page carry the portal's bad-credentials flash?
+/// Whether the text a page shows says the account is locked: the word "locked" on its
+/// own, not inside "blocked" or "unlocked".
+fn says_locked(shown: &str) -> bool {
+    shown
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "locked")
+}
+
+/// Does the text a page shows carry the portal's bad-credentials flash? Given the
+/// page's visible text, so a script or an attribute cannot.
 fn rejected_credentials(html: &str) -> bool {
     let lower = html.to_lowercase();
     lower.contains("email and password combination you entered is invalid")
@@ -875,6 +907,32 @@ mod tests {
     }
 
     #[test]
+    fn locked_is_a_word_the_page_shows() {
+        let page = |text: &str| {
+            visible_text(
+                &format!("<html><script>var locked = 1;</script><p>{text}</p></html>"),
+                usize::MAX,
+            )
+        };
+        assert!(says_locked(&page("Your account is locked.")));
+        assert!(says_locked(&page("LOCKED: too many attempts")));
+        for text in [
+            "Invalid email or password.",
+            "Requests are blocked",
+            "Your account was unlocked",
+        ] {
+            assert!(!says_locked(&page(text)), "{text}");
+        }
+        assert!(
+            !says_locked(&page("Sign in")),
+            "a script's word is not shown"
+        );
+        assert!(!rejected_credentials(&page(
+            "<span data-x=\"invalid email or password\"></span>Sign in"
+        )));
+    }
+
+    #[test]
     fn visible_text_strips_markup_and_collapses_space() {
         let html = "<div>\n  <p>Hello   <b>there</b></p>\n</div>";
         assert_eq!(visible_text(html, 100), "Hello there");
@@ -976,13 +1034,11 @@ mod tests {
     }
 
     #[test]
-    fn a_host_off_https_is_refused_before_the_keychain() {
-        let cfg = Config {
-            base_url: Some("http://portal.example".into()),
-            ..Config::default()
-        };
-        let creds = CredentialStore::new("piekstra.rpmfl.test-no-such-item");
-        let e = Portal::from_cached_session(&cfg, &creds).err().unwrap();
+    fn a_host_off_https_is_refused_before_a_session_is_sent() {
+        let timeout = Duration::from_secs(1);
+        let e = Portal::with_session("http://portal.example", timeout, "dummy", None)
+            .err()
+            .unwrap();
         assert!(matches!(e, CliError::Usage(_)), "{e}");
     }
 
@@ -1028,17 +1084,6 @@ mod tests {
             "https://example.appfolio.com/oportal/api/x"
         );
         assert_eq!(p.url("https://other/y"), "https://other/y");
-    }
-
-    #[test]
-    fn sync_is_a_noop_without_a_keychain_binding() {
-        // `Portal::new` is the login-time client: it has no cached session to
-        // write back to, so syncing must do nothing rather than panic.
-        let p = Portal::new("https://example.appfolio.com", Duration::from_secs(45)).unwrap();
-        assert!(p.sync.is_none());
-        p.seed_cookie(SESSION_COOKIE, "fresh");
-        p.sync_session();
-        assert_eq!(p.cookie(SESSION_COOKIE).as_deref(), Some("fresh"));
     }
 
     #[test]

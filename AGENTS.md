@@ -9,7 +9,7 @@ Guidance for AI coding agents (and humans) working in this repo. Tool-agnostic;
 Management franchises hand to rental-property owners. A thin, portal-specific
 layer over the shared [`cli-common`](https://github.com/piekstra/cli-common)
 `pk-cli-*` crates (auth, http, config, secrets, self-update, MCP), pinned to
-**v0.27.0**. This repo owns
+**v0.57.0**. This repo owns
 only the portal client, the commands, their DTOs, and the tools `rpmfl mcp` serves.
 
 There is no official API. Everything targets the undocumented JSON endpoints
@@ -29,14 +29,27 @@ Run `make verify` before considering a change done — it's exactly what CI runs
 
 ## Layout
 
-- `src/main.rs` — clap command tree, the login flow, exit-code mapping.
+- `src/main.rs` — clap command tree, `--profile` (`as_profile`: every account command
+  names a profile; no default, no variable), `config`, exit-code mapping.
+- `src/account.rs` — one profile's account: its stored sign-in, and `Account::send`,
+  the one place the password is sent, under the refresh lock and through
+  `pk_cli_auth::password_guard`. Never add another path. A two-factor answer with no
+  terminal is `Why::NeedsPerson` and requests no code; only a session the portal sends
+  back to its login page right after the post is `Why::OutcomeUnknown`.
+- `src/auth.rs` — `auth login|status|retry|logout|set-credential`.
+- `src/credentials.rs` — where a profile's sign-in is: a vault entry, or the keychain
+  items of the sign-in from before profiles, written item by item. The feature
+  `test-keys` gives the tests a keychain in files (`RPMFL_TEST_KEYS`) and a clock
+  (`RPMFL_TEST_NOW`), and refuses any portal off 127.0.0.1; a release has none of it,
+  and `make smoke` and the release job check.
+- `src/profiles.rs` — `rpmfl profiles`, over cli-common's shared command.
 - `src/client.rs` — the portal HTTP client: cookie session, CSRF handling, the
   two-factor dance, and the redirect-means-expired detection. Its module doc
   explains the auth model and why the device-trust token isn't usable here.
 - `src/commands/*.rs` — one module per command group; `misc.rs` holds the
   small single-endpoint reads. Each renders a human table and a `--json` DTO.
-- `src/config.rs` — non-secret config; secrets live in the keychain (`rpmfl mcp` also
-  reads `$RPMFL_SESSION` first).
+- `src/config.rs` — non-secret config: each profile's `base_url` and `username`, the
+  shared `timeout_secs`. A profile with no `base_url` is exit 2 before any key is read.
 - `src/mcp.rs` — `rpmfl mcp`: read-only tools over the `Reads` seam, which offers GETs
   to fixed paths alone. Its module doc says why it never signs in, never sends the
   password and never writes the keychain. `tests/mcp_readonly.rs` holds every tool to
