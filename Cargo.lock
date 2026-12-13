@@ -1593,17 +1593,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pk-cli-http"
-version = "0.57.0"
-source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
-dependencies = [
- "clap",
- "pk-cli-core",
- "reqwest",
- "serde_json",
-]
-
-[[package]]
 name = "pk-cli-mcp"
 version = "0.57.0"
 source = "git+https://github.com/piekstra/cli-common?tag=v0.57.0#45cfe52918490bba42ee583462fb08b3d5d9e4d3"
@@ -2066,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-fl-cli"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2075,7 +2064,6 @@ dependencies = [
  "pk-cli-config",
  "pk-cli-core",
  "pk-cli-documents",
- "pk-cli-http",
  "pk-cli-mcp",
  "pk-cli-secrets",
  "pk-cli-selfupdate",
@@ -2084,6 +2072,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,13 +1,16 @@
 //! Non-secret settings (`~/.config/rpmfl/config.json`).
 //!
-//! The portal password and the 2FA device-trust token live in the OS keychain
-//! (service `piekstra.rpmfl`), never here.
+//! Each profile keeps its portal host and login email. The top-level `base_url`
+//! and `username` are the ones from before profiles: the profile that adopted that
+//! sign-in reads them, and writes them when they change, so the release before
+//! profiles still finds them. The portal password, the session and the device
+//! token are never here: see [`crate::credentials`].
 
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
-/// Environment fallback for the portal host.
-pub const ENV_BASE_URL: &str = "RPMFL_BASE_URL";
+use crate::BIN;
 
 /// Per-request HTTP budget when neither `--timeout` nor `timeout_secs` says
 /// otherwise. Generous next to the portal's usual sub-second answers, but
@@ -15,29 +18,10 @@ pub const ENV_BASE_URL: &str = "RPMFL_BASE_URL";
 /// 60s budget of a wrapping tool.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 45;
 
-/// Keychain account the portal password is stored under.
-pub const KEYCHAIN_ACCOUNT: &str = "password";
-
-/// Keychain account for the cached `_oportal_session` cookie. Portal reads
-/// authenticate with this cookie alone, so caching it is what lets ordinary
-/// commands run without re-doing the two-factor dance every time.
-pub const SESSION_ACCOUNT: &str = "session";
-
-/// Keychain account for a half-finished login: the session that requested a
-/// two-factor code, parked so a follow-up `auth login --code <CODE>` can
-/// resume it. AppFolio ties a pending code to the session that asked for it,
-/// so a second invocation starting a fresh login would present the code
-/// against a session that never requested one.
-pub const PENDING_SESSION_ACCOUNT: &str = "pending-session";
-
-/// Keychain account for the 2FA "remember this device" token. AppFolio binds
-/// it to browser-side fingerprinting, so it rarely spares a plain HTTP client
-/// the challenge — stored and replayed anyway since it costs one cookie.
-pub const DEVICE_TOKEN_ACCOUNT: &str = "device-token";
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
-    /// The portal host, e.g. `https://<subdomain>.appfolio.com`.
+    /// The portal host from before profiles, the adopted profile's: e.g.
+    /// `https://<subdomain>.appfolio.com`.
     ///
     /// Deliberately has no default: the subdomain is issued per property-
     /// management company, so baking one in would both be wrong for everyone
@@ -45,29 +29,60 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 
-    /// Portal login email (identity label only; secrets stay in the keychain).
+    /// The login email from before profiles, the adopted profile's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
     /// Per-request HTTP timeout in seconds (default [`DEFAULT_TIMEOUT_SECS`];
-    /// the `--timeout` flag overrides for one invocation).
+    /// the `--timeout` flag overrides for one invocation). Shared by every profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+
+    /// The profiles, one for each portal login.
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    pub profiles: Profiles,
+}
+
+/// What the config keeps for one profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    /// The portal host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// The login email, an identity label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 impl Config {
-    /// Resolve the portal host: config, then `$RPMFL_BASE_URL`.
-    pub fn base_url(&self) -> Result<String, CliError> {
-        self.base_url
-            .clone()
-            .or_else(|| std::env::var(ENV_BASE_URL).ok().filter(|s| !s.is_empty()))
-            .ok_or_else(|| {
-                CliError::Usage(format!(
-                    "no portal host configured — run `rpmfl config set base_url \
-                     https://<subdomain>.appfolio.com` (your property manager's portal URL), \
-                     or set ${ENV_BASE_URL}"
-                ))
-            })
+    /// `profile`'s own settings, with the top-level ones from before profiles where it
+    /// adopted that sign-in and has none of its own.
+    pub fn settings_of(&self, profile: &StoredProfile) -> Result<Settings, CliError> {
+        let own: Settings = self.profiles.settings(profile.name())?;
+        if profile.legacy_credential().is_none() {
+            return Ok(own);
+        }
+        Ok(Settings {
+            base_url: own.base_url.or_else(|| self.base_url.clone()),
+            username: own.username.or_else(|| self.username.clone()),
+        })
+    }
+
+    /// The portal host of `profile`: exit 2 with the command that sets it, when it has
+    /// none. No variable supplies one: it decides where a password goes.
+    pub fn base_url(&self, profile: &StoredProfile) -> Result<String, CliError> {
+        self.settings_of(profile)?
+            .base_url
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| no_host(profile.name()))
+    }
+
+    /// The login email `profile` signs in with.
+    pub fn username(&self, profile: &StoredProfile) -> Result<Option<String>, CliError> {
+        Ok(self
+            .settings_of(profile)?
+            .username
+            .filter(|u| !u.trim().is_empty()))
     }
 
     /// The effective per-request HTTP budget.
@@ -79,18 +94,18 @@ impl Config {
     pub fn timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1))
     }
-
-    /// Resolve the login email: config, then `$RPMFL_USERNAME`.
-    pub fn username(&self) -> Option<String> {
-        self.username.clone().or_else(|| {
-            std::env::var("RPMFL_USERNAME")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-    }
 }
 
-/// Config keys settable via `rpmfl config set <key> <value>`.
+/// The error of a profile with no portal host.
+pub fn no_host(profile: &ProfileName) -> CliError {
+    CliError::Usage(format!("profile `{profile}` has no portal host")).with_remedy(format!(
+        "run `{BIN} config set base_url https://<subdomain>.appfolio.com --profile {profile}` \
+         (your property manager's portal URL)"
+    ))
+}
+
+/// Config keys settable via `rpmfl config set <key> <value>`: `timeout_secs` for every
+/// profile, `base_url` and `username` for the one of `--profile`.
 pub const KNOWN_KEYS: &[&str] = &["base_url", "username", "timeout_secs"];
 
 #[cfg(test)]
@@ -114,5 +129,30 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(cfg.timeout(), std::time::Duration::from_secs(1));
+    }
+
+    /// The adopted profile reads the host and the email from before profiles; another
+    /// profile does not, and has no host until it is given one.
+    #[test]
+    fn only_the_adopted_profile_reads_the_settings_item_before_profiles() {
+        let mut cfg = Config {
+            base_url: Some("https://old.appfolio.com".into()),
+            username: Some("owner1@example.com".into()),
+            ..Config::default()
+        };
+        let name = |n: &str| ProfileName::parse(n).unwrap();
+        cfg.profiles.adopt_legacy(name("home"), "password").unwrap();
+        cfg.profiles.add(name("work"));
+        let home = cfg.profiles.stored(&name("home")).unwrap();
+        let work = cfg.profiles.stored(&name("work")).unwrap();
+        assert_eq!(cfg.base_url(&home).unwrap(), "https://old.appfolio.com");
+        assert_eq!(
+            cfg.username(&home).unwrap().as_deref(),
+            Some("owner1@example.com")
+        );
+        let e = cfg.base_url(&work).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--profile work"), "{e}");
+        assert_eq!(cfg.username(&work).unwrap(), None);
     }
 }

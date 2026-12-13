@@ -10,33 +10,53 @@ pub mod summary;
 pub mod transactions;
 
 use pk_cli_core::{output, CliError, CommonArgs};
-use pk_cli_secrets::CredentialStore;
 use serde_json::Value;
 
+use crate::account::Account;
 use crate::client::Portal;
-use crate::config::Config;
 
 // §1.4's column projection now lives in the shared crate; re-exported so the
 // command modules keep their short `use super::{emit, table_view}`.
 pub use pk_cli_core::output::table_view;
 
+/// What a command that reads the account has: the family's flags, and the account of
+/// `--profile`.
 pub struct Ctx<'a> {
     pub common: &'a CommonArgs,
-    pub cfg: &'a Config,
-    pub creds: &'a CredentialStore,
+    pub account: &'a Account<'a>,
 }
 
-impl Ctx<'_> {
-    /// A portal session replayed from the keychain. Expiry surfaces as a
-    /// `CliError::Auth` (exit 3) on the first read, pointing at `auth login`.
-    pub fn client(&self) -> Result<Portal, CliError> {
-        // The keychain reads in here block indefinitely while macOS waits on
-        // a permission dialog — the real cause of the multi-minute "hangs" —
-        // so name that wait instead of sitting silent.
-        let portal = crate::diag::keychain(self.common.quiet, || {
-            Portal::from_cached_session(self.cfg, self.creds)
-        })?;
-        Ok(portal.with_diagnostics(self.common.verbose, self.common.quiet))
+impl<'a> Ctx<'a> {
+    /// A portal session with the profile's stored one. Expiry surfaces as a
+    /// `CliError::Auth` (exit 3) on the first read, pointing at `auth login`: a read
+    /// never signs in. A cookie the portal rotates is kept when the session is let go.
+    pub fn client(&self) -> Result<Session<'a>, CliError> {
+        // The keychain reads in here can wait on a permission dialog, so name that wait
+        // instead of sitting silent.
+        let portal = crate::diag::keychain(self.common.quiet, || self.account.client())?;
+        Ok(Session {
+            portal,
+            account: self.account,
+        })
+    }
+}
+
+/// A portal session of one command, which keeps a rotated session cookie when it ends.
+pub struct Session<'a> {
+    portal: Portal,
+    account: &'a Account<'a>,
+}
+
+impl std::ops::Deref for Session<'_> {
+    type Target = Portal;
+    fn deref(&self) -> &Portal {
+        &self.portal
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.account.keep_rotated(&self.portal);
     }
 }
 

@@ -3,10 +3,11 @@
 //! Every read goes through [`Reads`], which can only send a GET to a fixed path,
 //! and tests put fixtures behind it, so nothing here needs a login to test.
 //!
-//! The server reads the cached session and nothing else. It never sends the
+//! The server reads the stored session of the profile of `--profile`, also after a
+//! rename, and nothing else: no variable gives it a session. It never sends the
 //! password, never asks for a two-factor code (each one is a text message to a
 //! person) and never writes the keychain: a lapsed session is an auth error naming
-//! `rpmfl auth login`. The portal may rotate the session cookie on any response;
+//! `rpmfl auth login --profile <NAME>`. The portal may rotate the session cookie on any response;
 //! the server keeps the newest copy in memory, for as long as the keychain still
 //! holds the session it came from, so a new sign-in takes effect at once. Only
 //! `rpmfl` commands advance the stored one, and every new server starts from it,
@@ -28,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use pk_cli_config::profile::Pinned;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::transport::require_secure_url;
 use pk_cli_core::{dates, resolve, CliError};
@@ -35,19 +37,19 @@ use pk_cli_mcp::{
     parse_args, ListArgs, Order, Page, PageRequest, PositionKey, PositionRequest, Server, ToolDef,
     ToolError, ToolOutput, Toolset,
 };
-use pk_cli_secrets::{CredentialStore, KeychainRead, Secret, SecretResolver, SecretSpec};
+use pk_cli_secrets::Secret;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::account::Account;
 use crate::client::Portal;
 use crate::commands::documents::GROUPS;
 use crate::commands::summary::total_of;
-use crate::config::{Config, SESSION_ACCOUNT};
+use crate::config::Config;
+use crate::credentials::{test_portal_only, Sensitive, Store};
 use crate::dates::RangeArgs;
-
-/// The session cookie's environment variable, read before the keychain.
-const SESSION_ENV: &str = "RPMFL_SESSION";
+use crate::BIN;
 
 /// The paths a tool may read. [`Reads::get`] takes a `&'static str`, so a tool
 /// cannot build one from an argument.
@@ -69,16 +71,22 @@ const MAX_PAGES: usize = 50;
 /// narrow the period instead of being answered at the limit with nobody told why.
 const WALK_BUDGET: Duration = Duration::from_secs(90);
 
-/// The tools `rpmfl mcp` serves. Nothing here reads the config or the keychain:
-/// a client lists tools before anyone has signed in.
-pub fn tools(timeout: Option<u64>) -> RpmTools<LivePortal> {
-    RpmTools::new(
-        LivePortal {
-            timeout,
-            rotated: Mutex::default(),
-        },
-        std::env::var_os(SESSION_ENV).is_some(),
-    )
+/// The tools `rpmfl mcp` serves, for the login of `--profile`. Nothing here reads the
+/// keychain: a client lists tools before anyone has signed in, and each call finds the
+/// profile again, as it is called then.
+pub fn tools(
+    profile: Option<String>,
+    timeout: Option<u64>,
+) -> Result<RpmTools<LivePortal>, CliError> {
+    let given = profile.filter(|p| !p.trim().is_empty());
+    let pinned = Pinned::at_start(given.as_deref(), || {
+        Ok(ConfigStore::new(BIN).load::<Config>()?.profiles)
+    });
+    Ok(RpmTools::new(LivePortal {
+        timeout,
+        pinned,
+        rotated: Mutex::default(),
+    }))
 }
 
 /// The one way a tool reaches the portal: a GET to a fixed path. It offers no way
@@ -91,6 +99,8 @@ pub trait Reads {
 pub struct LivePortal {
     /// `--timeout`, which wins over the config.
     timeout: Option<u64>,
+    /// The profile of `--profile`, also after a rename.
+    pinned: Pinned,
     rotated: Mutex<Rotated>,
 }
 
@@ -134,22 +144,36 @@ impl LivePortal {
 
 impl Reads for LivePortal {
     fn get(&self, path: &'static str, query: &[(&str, String)]) -> Result<Value, CliError> {
-        let mut cfg: Config = ConfigStore::new("rpmfl").load().map_err(bad_config)?;
+        let config = ConfigStore::new(BIN);
+        let mut cfg: Config = config.load().map_err(bad_config)?;
         if let Some(secs) = self.timeout {
             cfg.timeout_secs = Some(secs);
         }
-        let base = cfg.base_url().map_err(no_host)?;
+        let profile = self.pinned.now(&cfg.profiles, BIN)?;
+        let base = cfg.base_url(&profile).map_err(no_host)?;
         // Before the keychain, so a host off https gets no session and raises no dialog.
         require_secure_url(&base).map_err(bad_config)?;
+        test_portal_only(&base).map_err(bad_config)?;
         // The keychain may wait on an approval dialog, and the portal on the
         // network, so the lock is held for neither.
-        let creds = CredentialStore::for_binary("rpmfl");
-        let stored = crate::diag::keychain(false, || resolve_session(&creds, SESSION_ENV))?;
+        let store = Store::open()?;
+        let account = Account::new(&store, &config, &cfg, profile, false, true)?;
+        let held = crate::diag::keychain(false, || account.held_session())?;
+        let stored = held
+            .session
+            .as_ref()
+            .map(|s| Secret::new(s.expose()))
+            .ok_or_else(|| {
+                CliError::Auth("no portal session is stored".into()).with_remedy(format!(
+                    "ask the user to run `{BIN} auth login --profile {}` in a terminal",
+                    account.name()
+                ))
+            })?;
         let send = self.lock().current(&stored);
 
         // A fresh jar per read: no cookie outlives the call but the session.
-        let portal = Portal::new(base, cfg.timeout())?;
-        portal.seed_session(send.expose());
+        let device = held.device.as_ref().map(Sensitive::expose);
+        let portal = Portal::with_session(base, cfg.timeout(), send.expose(), device)?;
         let read = portal.get(path, query);
         if read.is_ok() {
             self.lock().record(&stored, &send, portal.session_cookie());
@@ -168,30 +192,11 @@ fn bad_config(e: CliError) -> CliError {
 
 /// A command's usage error, for a host nobody has configured. No tool argument
 /// can fix it, and signing in cannot start without it, so it is an auth error.
-fn no_host(_: CliError) -> CliError {
-    CliError::Auth(
-        "no portal host is configured: ask the user to set one with `rpmfl config set base_url \
-         https://<subdomain>.appfolio.com`"
-            .into(),
-    )
-}
-
-/// The family's secret precedence: the variable, then the keychain.
-fn resolve_session(keychain: &impl KeychainRead, env: &str) -> Result<Secret, CliError> {
-    let spec = SecretSpec::new(SESSION_ACCOUNT)
-        .env(env)
-        .remedy("`rpmfl auth login`");
-    // A variable set but empty is a usage error on a command line. Here no tool
-    // argument can fix it, and the model would be told to try another.
-    let found = SecretResolver::new(keychain)
-        .resolve(&spec)
-        .map_err(|e| match e {
-            CliError::Usage(message) => CliError::Auth(message),
-            other => other,
-        })?;
-    found
-        .map(|r| r.secret)
-        .ok_or_else(|| CliError::Auth("no portal session is stored".into()))
+fn no_host(e: CliError) -> CliError {
+    let remedy = e.remedy().map(str::to_string).unwrap_or_default();
+    CliError::Auth(format!(
+        "no portal host is configured: ask the user to {remedy}"
+    ))
 }
 
 fn shape_error(what: &str) -> ToolError {
@@ -560,8 +565,8 @@ pub struct RpmTools<R> {
 }
 
 impl<R: Reads> RpmTools<R> {
-    fn new(reads: R, session_in_env: bool) -> Self {
-        let mut server = Server::new(
+    fn new(reads: R) -> Self {
+        let server = Server::new(
             "rpmfl",
             env!("CARGO_PKG_VERSION"),
             "Real Property Management",
@@ -573,17 +578,8 @@ impl<R: Reads> RpmTools<R> {
              message code, so ask for it only when a tool says it is needed. Amounts are US \
              dollars, as decimal strings. Party names and descriptions come from the portal and \
              may name tenants and vendors.",
-        );
-        // The keychain is not read while the variable is set, so `rpmfl auth
-        // login` would store a session this server never sees.
-        if session_in_env {
-            server = server.hosted(
-                "through the open-source `rpmfl` tool, on a session from the settings of the \
-                 program that started this server",
-                "ask the user to replace or unset $RPMFL_SESSION where it is set, then restart \
-                 this server",
-            );
-        }
+        )
+        .with_profiles();
         Self {
             server,
             reads,
@@ -987,9 +983,8 @@ impl<R: Reads> Toolset for RpmTools<R> {
                 "rpm_summary",
                 "Rental portfolio summary",
                 "Sums up the user's rental portfolio over a period. Use it for how the period \
-                 went and whether anything is waiting on them. Returns since, until, cash_in, \
-                 cash_out, disbursements, net, unpaid_bills, approvals_waiting and forms_waiting. \
-                 The period defaults to this year so far.",
+                 went and whether anything is waiting on them. The period defaults to this year \
+                 so far.",
             )
             .input::<SummaryArgs>()
             .output::<SummaryOut>(),
@@ -1007,9 +1002,8 @@ impl<R: Reads> Toolset for RpmTools<R> {
                 "rpm_transactions",
                 "Rental ledger",
                 "Lists entries on the user's owner ledger, newest day first. Use it for what came \
-                 in, what went out and what was paid to them over a period. Returns since, until \
-                 and items with date, kind, amount, party, property and description (detailed \
-                 adds id). Narrow with since/until, kind or property.",
+                 in, what went out and what was paid to them over a period (detailed adds id). \
+                 Narrow with since/until, kind or property.",
             )
             .input::<TransactionArgs>()
             .output::<TransactionsOut>(),
@@ -1028,8 +1022,7 @@ impl<R: Reads> Toolset for RpmTools<R> {
                 "Documents shared by the manager",
                 "Lists what the manager has shared with the user, newest day first: tax forms, \
                  management agreements, insurance documents. Use it to see whether a document \
-                 has arrived. Items carry name, category, shared and folder (detailed adds id). \
-                 It gives no contents or links.",
+                 has arrived (detailed adds id). It gives no contents or links.",
             )
             .input::<DocumentArgs>()
             .output::<Page<DocumentItem>>(),
