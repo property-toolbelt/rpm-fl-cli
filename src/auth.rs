@@ -86,10 +86,9 @@ pub fn login(
         }
         let record = latest.beside.guard.record().cloned();
         let sender = match &record {
-            // Nobody is there to answer a code or to decide on another try.
-            Some(block) if unattended => return Err(account.blocked(block)),
-            // Having the code sent is what this command is for.
-            Some(block) if block.why == Why::NeedsPerson => Sender::Person(block),
+            // Having the code sent is what this command is for, with a person to read it.
+            Some(block) if block.why == Why::NeedsPerson && !unattended => Sender::Person(block),
+            // The guard decides: once more after the pause of an unknown outcome, else not.
             _ => Sender::Run,
         };
         let channel = (!unattended).then_some(args.channel);

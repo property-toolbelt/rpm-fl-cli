@@ -159,9 +159,16 @@ impl Portal {
     }
 
     /// Inject a cookie into the jar for the portal's host.
+    /// Put a cookie of this portal into the jar. `Secure` on https, so it never leaves
+    /// over plain http; an http base is this machine alone ([`require_secure_url`]),
+    /// where a cookie marked so would not be sent at all.
     fn seed_cookie(&self, name: &str, value: &str) {
+        let secure = match self.base.starts_with("https://") {
+            true => "; Secure",
+            false => "",
+        };
         self.jar
-            .add_cookie_str(&format!("{name}={value}; Path=/; Secure"), &self.base_url());
+            .add_cookie_str(&format!("{name}={value}; Path=/{secure}"), &self.base_url());
     }
 
     /// Read a cookie value back out of the jar.

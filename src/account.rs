@@ -435,9 +435,10 @@ impl<'a> Account<'a> {
             false => String::new(),
         };
         match (block.why, &block.again_at) {
-            (Why::OutcomeUnknown, Some(_)) => {
-                format!("a command after that sends it once more by itself, and {retry} now")
-            }
+            (Why::OutcomeUnknown, Some(_)) => format!(
+                "`{BIN} auth login --profile {name}` after that sends it once more, and {retry} \
+                 now"
+            ),
             (Why::OutcomeUnknown, None) => {
                 format!("{retry} sends it once more; with another password, {new}")
             }

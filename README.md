@@ -28,16 +28,28 @@ Prebuilt tarballs ship with each release; `rpmfl self-update` pulls the latest.
 
 ## Quick start
 
+Each portal login is a profile, and every command that reads an account names one with
+`--profile <NAME>`. There is no default profile, and no variable or setting picks one.
+
 ```console
-$ rpmfl config set base_url https://<subdomain>.appfolio.com   # your portal's URL
-$ rpmfl config set username you@example.com
-$ rpmfl auth login          # prompts for password, then the 2FA code
-$ rpmfl summary
+$ rpmfl profiles add home
+$ rpmfl --profile home config set base_url https://<subdomain>.appfolio.com   # your portal's URL
+$ rpmfl --profile home config set username owner1@example.com
+$ rpmfl --profile home auth login     # prompts for password, then the 2FA code
+$ rpmfl --profile home summary
 ```
 
+A command that reads an account without `--profile` is exit 2, and so is a profile with
+no `base_url`; neither reads the keychain. `rpmfl profiles list` shows the names.
+
 `auth login` stores your password in the OS keychain and caches the portal
-session there too. Later commands reuse the session; when the portal expires
-it, any command exits 3 and tells you to run `auth login` again.
+session there too. Later commands reuse the session; no command but `auth login` and
+`auth retry` ever sends the password. When the portal expires the session, any command
+exits 3 and tells you to run `auth login` again.
+
+Upgrading from 0.3: the sign-in you had becomes a profile with `rpmfl profiles adopt
+<NAME>`, which keeps its keychain items and its `base_url` and `username`, so 0.3.3 can
+still read them.
 
 `rpmfl auth status` answers from local state — it reports whether a session is
 *stored*, which stays "yes" after the portal has quietly expired it. Add
@@ -48,27 +60,49 @@ To load the password from a password manager instead of typing it:
 
 ```console
 $ op read 'op://Private/<your-portal-item>/password' \
-    | rpmfl auth set-credential --stdin --overwrite
+    | rpmfl --profile home auth set-credential --stdin --overwrite
 ```
 
 ### Two-factor
 
 AppFolio challenges unrecognized devices. On a terminal, `rpmfl auth login`
-sends a code and prompts for it. Without a TTY — a script, CI, or an editor's
-shell — it sends the code, parks the half-finished login, and exits 3 telling
-you to finish with:
+has the portal send a code and prompts for it. A code is a text message to a
+person, so without a terminal — a script, CI, an agent — no code is ever
+requested: the sign-in stops (exit 3, `password_needs_person`) and is on record,
+and no run without a person sends the password again until one runs `auth login`
+or `auth retry` at a terminal. If a prompt for a code was left unanswered, finish
+that login with:
 
 ```console
-$ rpmfl auth login --code 123456
+$ rpmfl --profile home auth login --code 123456
 ```
 
-That second run resumes the parked session rather than starting a new one,
-because the portal only honors a code against the session that requested it.
-`--channel call` switches from SMS to a voice call when texts are slow.
+That run resumes the parked session rather than starting a new one, because the
+portal only honors a code against the session that requested it. While that code
+can still be entered (exit 3, `code_waiting`), `auth login` asks for no other;
+`--new-code` does. `--channel call` switches from SMS to a voice call when texts
+are slow.
 
 After one successful login, `rpmfl` stores the portal's 30-day "remember this
-device" token, so a lapsed session usually renews with no code at all — you
-should only be asked roughly once a month. [`docs/api.md`](docs/api.md)
+device" token, so `auth login` after a lapsed session usually needs no code at
+all — you should only be asked roughly once a month.
+
+### When a sign-in does not work
+
+What came of each try of the stored password is kept beside it. After the portal
+refuses it or says the account is locked, nothing sends it again (exit 3,
+`password_refused` or `account_locked`), since each failed sign-in counts toward
+the account's lock. A try with no answer, or a 500, allows one more `auth login`
+after 15 minutes, and after a second, none (`password_outcome_unknown`). A session
+the portal sends straight back to its login page counts as no answer; a check that
+fails any other way keeps the session. `auth status` shows `password_block`.
+
+```sh
+rpmfl --profile home auth retry               # send it once more, after you checked; asks first
+rpmfl --profile home auth login --overwrite   # store another password and sign in
+```
+
+`auth retry` with nothing on record says so and sends nothing. [`docs/api.md`](docs/api.md)
 covers the device-trust behaviour and the send-code endpoint, which is an XHR
 rather than the form the page appears to submit.
 
@@ -90,13 +124,17 @@ rpmfl approvals [--page N]                              # estimates awaiting you
 rpmfl forms                                             # documents needing a signature
 rpmfl api <PATH> [--query k=v]                          # raw portal passthrough
 rpmfl mcp [--new-token | --http --port 8751]            # read-only tools for Claude
-rpmfl auth login|status [--verify]|logout|set-credential # credentials and session
+rpmfl auth login|status [--verify]|retry|logout|set-credential|key # one profile's sign-in
+rpmfl auth reset                                        # a lost vault key: removes every sign-in
+rpmfl profiles list|add|rename|remove|adopt|leftovers   # the profiles, one per portal login
 rpmfl config path|show|set|unset                        # non-secret settings
 rpmfl completions <shell> | rpmfl info | rpmfl self-update
 ```
 
-Global flags: `--json`, `-v/--verbose`, `-q/--quiet`, `--no-color`,
-`--timeout <SECS>`.
+Global flags: `--profile <NAME>` (required by every command above that reads an
+account), `--json`, `-v/--verbose`, `-q/--quiet`, `--no-color`, `--timeout <SECS>`.
+`profiles`, `info`, `completions`, `self-update`, `auth reset` and `config path` take no
+`--profile`.
 
 ### When a command seems to hang
 
@@ -107,7 +145,7 @@ with nothing printed. `rpmfl` now names that wait on stderr after a few
 seconds, and `-v` times every request:
 
 ```console
-$ rpmfl -v properties list
+$ rpmfl -v --profile home properties list
 rpmfl: waiting on the OS keychain — if macOS is showing a permission dialog, choose "Always Allow" so future runs skip it (4s elapsed)
 rpmfl: GET /oportal/api/owner_properties -> HTTP 200 in 0.31s
 ```
@@ -125,36 +163,38 @@ for tool wrappers with a 60s limit.
 approve an estimate, sign a form, make a contribution or change anything at the portal.
 Document results name documents and carry no link and no contents.
 
-**Claude Code.** After `rpmfl auth login`:
+The server acts for one profile, named when it starts, and reads that profile's
+session, also after the profile is renamed. Listing the tools needs none; a call without
+one says to set it.
+
+**Claude Code.** After `rpmfl --profile home auth login`:
 
 ```sh
-claude mcp add rpm -- rpmfl mcp
+claude mcp add rpm -- rpmfl mcp --profile home
 ```
 
 Or install the `rpm-fl-cli` plugin from
-[claude-plugins](https://github.com/piekstra/claude-plugins), which runs the same
-command.
+[claude-plugins](https://github.com/piekstra/claude-plugins), and give it the profile.
 
 **Claude Desktop.** Download `rpmfl-<version>.mcpb` from the
 [latest release](https://github.com/property-toolbelt/rpm-fl-cli/releases/latest) and open it.
-It asks for nothing: the bundled `rpmfl` reads the session your installed `rpmfl`
-cached. On macOS the bundled binary is a different program to the keychain, so its
+It asks for the profile and nothing else: the bundled `rpmfl` reads the session your
+installed `rpmfl` cached for it. On macOS the bundled binary is a different program to the keychain, so its
 first call raises a keychain prompt for the `piekstra.rpmfl` item; choose **Always
 Allow**, or every call will ask again.
 
 Any other MCP client that launches a local server can run `rpmfl mcp`.
 
 The tools never sign in, never send your password and never ask for a two-factor code.
-When the portal's session expires, they say so, and you run `rpmfl auth login` again.
+When the portal's session expires, they say so, and you run `rpmfl --profile <NAME> auth
+login` again.
 Plan on that: the server keeps a rotated session cookie in memory only, Claude starts a
 new server for each launch or session, and each new one starts from the session last
 stored, which only `rpmfl` commands advance. `rpmfl auth status --verify` advances the
 stored session without signing in, as long as it still works. How long the portal lets an
 idle session live has not been measured.
 
-The tools read `$RPMFL_SESSION` first if it is set, then the keychain. A session in that
-variable that has expired must be replaced or unset where it is set, and the server
-restarted, since the keychain is not read while it is set.
+No variable gives the tools a session: `$RPMFL_SESSION` is no longer read.
 
 **Claude on the web and mobile.** claude.ai reaches tools through a remote connector,
 and your portal session stays on your computer, so `rpmfl` serves the same tools from
@@ -192,7 +232,7 @@ Install the new release's `.mcpb` too.
 A period overview:
 
 ```console
-$ rpmfl summary --since 2026-01-01
+$ rpmfl --profile home summary --since 2026-01-01
 cash_in: 24000.0
 cash_out: 3000.0
 disbursements: 18000.0
@@ -206,24 +246,24 @@ unpaid_bills: 0.0
 The ledger, filtered and machine-readable:
 
 ```console
-$ rpmfl transactions list --type cash-out --limit 3
+$ rpmfl --profile home transactions list --type cash-out --limit 3
 POSTEDON | TYPE | AMOUNT | PARTYNAME | DESCRIPTION
 2026-07-09 | cashOut | 350.0 | Sample Property Mgmt | Replace CO detectors
 2026-07-09 | cashOut | 300.0 | Sample Property Mgmt | Management fees
 
-$ rpmfl --json transactions list --type cash-out --limit 3 \
+$ rpmfl --profile home --json transactions list --type cash-out --limit 3 \
     | jq '[.transactions[] | {postedOn, amount, description}]'
 ```
 
 Pull this year's 1099:
 
 ```console
-$ rpmfl documents list
+$ rpmfl --profile home documents list
 ID   | NAME                 | CATEGORY             | DATE       | SIZE
 1001 | Owner_1099_2025.pdf  | shared               | 2026-01-18 | 34099
 1002 | Management Agreement | management-agreement | 2025-04-08 |
 
-$ rpmfl documents get 1001 -o ~/Documents/taxes/1099-2025.pdf
+$ rpmfl --profile home documents get 1001 -o ~/Documents/taxes/1099-2025.pdf
 ```
 
 `documents` follows the family's shared **`documents/v1`** profile: `list`
@@ -235,10 +275,19 @@ portal payload plus a `schema` tag so downstream tools can version against it.
 ## Configuration
 
 Non-secret settings live in `~/.config/rpmfl/config.json` (`rpmfl config
-path`): `base_url` and `username`. Secrets never go there — the password,
-session cookie, and device token live in the OS keychain under service
-`piekstra.rpmfl`. `RPMFL_BASE_URL` and `RPMFL_USERNAME` override the
-configured values.
+path`): each profile's `base_url` and `username` (`rpmfl --profile <NAME> config
+set …`), and `timeout_secs`, which every profile shares and which takes no
+`--profile`. The profile that adopted the sign-in from before profiles keeps the
+top-level `base_url` and `username` too, which 0.3.3 reads. Secrets never go there:
+a profile's password, session cookie, device token and parked login are in a vault
+whose key is in the OS keychain under service `piekstra.rpmfl`; the adopted
+sign-in keeps its keychain items. `$RPMFL_BASE_URL`, `$RPMFL_USERNAME` and
+`$RPMFL_SESSION` are no longer read; `$RPMFL_TIMEOUT` still sets `--timeout`.
+
+After an update, run `rpmfl --profile <NAME> auth key` at the screen and answer each
+keychain dialog with Always Allow, so none is left for a run nobody watches. If the
+vault's key is lost, `rpmfl auth reset` removes every sign-in, of every profile, and
+the keychain items from before profiles.
 
 `base_url` has no default. AppFolio issues a subdomain per property-management
 company, so there is no host that would be right for everyone — and hardcoding

@@ -7,6 +7,7 @@
 //! - Every other profile has one entry in the vault (`pk_cli_auth::vault`).
 
 use std::fmt;
+#[cfg(any(test, feature = "test-keys"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -229,6 +230,7 @@ impl Store {
     }
 
     /// A store over `keys` with its vault and its lock in `dir`: a test's.
+    #[cfg(any(test, feature = "test-keys"))]
     pub fn at(keys: Arc<dyn KeyStore>, dir: &Path) -> Store {
         Store {
             vault: Vault::new(Arc::clone(&keys), dir.join("vault")),

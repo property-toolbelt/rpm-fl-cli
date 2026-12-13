@@ -3,6 +3,86 @@
 All notable changes to `rpmfl` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
+## 0.4.0 — unreleased
+
+Each portal login is a profile, and every command that reads an account names one with
+`--profile <NAME>`. There is no default profile, and no variable or setting picks one. The
+stored password is not sent again after the portal refused it.
+
+**Breaking**
+
+- Every account command (`summary`, `properties`, `ownerships`, `transactions`, `charges`,
+  `bills`, `documents`, `statements`, `approvals`, `forms`, `api`, `auth login|status|retry|
+  logout|set-credential|key`, `config set|unset base_url|username`) needs `--profile <NAME>`;
+  without one it is exit 2 (`profile_required`) before any keychain read. `profiles`,
+  `info`, `completions`, `self-update`, `auth reset`, `config path` and `config set|unset
+  timeout_secs` refuse it.
+- `base_url` and `username` belong to a profile. A profile with no `base_url` is exit 2
+  naming `rpmfl --profile <NAME> config set base_url`. `$RPMFL_BASE_URL` and
+  `$RPMFL_USERNAME` are no longer read; `$RPMFL_TIMEOUT` still is.
+- `rpmfl mcp` acts for the profile of `--profile`, also after a rename, and reads its session
+  from the keychain alone: `$RPMFL_SESSION` is no longer read. Listing the tools needs no
+  profile; a call without one says to set it. The Claude Desktop extension asks for the
+  profile.
+- `auth login` without a terminal requests no code. When the portal wants one, the sign-in
+  stops (exit 3, `password_needs_person`) and is on record; 0.3.3 had a code texted and
+  parked the login. `--non-interactive` likewise.
+- `auth login` stores a new password only with `--overwrite` when one is stored.
+
+**The sign-in from before profiles** becomes a profile with `rpmfl profiles adopt <NAME>`.
+Its password, session, device token and parked login stay in their keychain items, and its
+`base_url` and `username` at the top level of the config, where 0.3.3 reads them;
+`config set base_url|username` of that profile writes both. Before `config set username`
+changes that profile's email, the stored sign-in is marked as the earlier one's. A new
+profile keeps its sign-in in a vault whose key is in the keychain.
+
+**The password guard** (cli-common's `password_guard`):
+
+- Only `auth login` and `auth retry` send the stored password, under the refresh lock; no
+  read signs in. What came of each try is kept beside the password.
+- The login page again with "Invalid email or password" is a refusal; with "locked", a
+  lock. Neither is sent again until `auth retry` or a new password.
+- No answer after the post, or a 500, leaves the outcome unknown: one more `auth login`
+  after 15 minutes, then none. So does a session the portal sends straight back to its login
+  page; a check that fails any other way keeps the session. 400, 403, 404, 429 and 502-504,
+  or no connection, judge nothing.
+- `auth status` shows `password_block`.
+
+**New**
+
+- `rpmfl profiles list|add|rename|remove|adopt|leftovers`.
+- `auth retry` (`auth-retry/v1`): sends the stored password once more, after asking; with
+  nothing on record it says so and asks nothing.
+- `auth key` (`auth-key/v1`): reads every keychain item a later run can need, so each
+  dialog can be answered at the screen.
+- `auth reset` (`auth-reset/v1`): for a lost vault key, removes every sign-in of every
+  profile and the keychain items from before profiles.
+- `auth logout --forget` removes the profile's password, device token and parked login, and
+  the `rpmfl mcp --http` token; other profiles' settings and the shared ones stay.
+- cli-common v0.57.0, up from v0.27.0.
+
+**Callers on the maintainer's machine**, none changed by this release:
+
+| Caller | How it runs rpmfl | `--profile` |
+|---|---|---|
+| cli-mcp `rpmfl_cli` | any command | only when the model passes one |
+| claude-plugins `rpm-fl-cli` plugin | `rpmfl mcp` | no: the server starts, each call asks for the profile |
+| claude-plugins `organize-scans` skill | `rpmfl documents …`, `rpmfl auth login` | no |
+| tax-cli `tax pull` | `rpmfl summary --json`, then `rpmfl auth login --non-interactive` on a lapsed session | no; an open tax PR passes the registry's profile |
+
+### Rolling back to 0.3.3
+
+1. With this release, run `rpmfl --profile <NAME> auth status` for the adopted profile. If
+   it shows a `password_block`, store the right password first (`auth login --overwrite`):
+   0.3.3 keeps no record, and sends the stored password on every `auth login`.
+2. Copy `~/.config/rpmfl/config.json`. 0.3.3 reads its top-level keys, and drops the
+   `profiles` section the next time its `config set|unset` writes the file.
+3. Install 0.3.3 (its release tarball, or `cargo install --locked --git
+   https://github.com/property-toolbelt/rpm-fl-cli --tag v0.3.3`). It reads the adopted
+   profile's keychain items as they are. A profile kept in the vault does not exist for it.
+
+**Way back to 0.4.0**: install it, and put the copied config back if 0.3.3 rewrote it.
+
 ## 0.3.3 — 2026-11-03
 
 - `rpm_transactions`, `rpm_rent` and `rpm_documents` page by position, so a row that arrives between

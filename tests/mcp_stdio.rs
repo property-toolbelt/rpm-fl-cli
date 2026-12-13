@@ -1,7 +1,7 @@
 //! `rpmfl mcp` end to end: the real binary over stdio, as Claude Code and Claude
 //! Desktop launch it. Offline and keychain-free: listing tools touches no
-//! credential, and each call made fails on its arguments or on an empty
-//! `$RPMFL_SESSION` before any keychain read or request.
+//! credential, and each call made fails on its arguments or on a missing profile
+//! before any keychain read or request.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -40,18 +40,19 @@ struct Server {
 }
 
 impl Server {
-    fn start(config_home: &PathBuf, session: Option<&str>) -> Self {
+    fn start(config_home: &PathBuf, profile: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rpmfl"));
         command
             .arg("mcp")
             .env("XDG_CONFIG_HOME", config_home)
+            .env("HOME", config_home)
             .env_remove("RPMFL_SESSION")
-            .env("RPMFL_BASE_URL", "http://127.0.0.1:9")
+            .env_remove("RPMFL_BASE_URL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(session) = session {
-            command.env("RPMFL_SESSION", session);
+        if let Some(profile) = profile {
+            command.args(["--profile", profile]);
         }
         let mut child = command.spawn().expect("rpmfl starts");
         let stdin = child.stdin.take().unwrap();
@@ -116,7 +117,7 @@ fn a_client_initializes_lists_and_gets_an_actionable_usage_error() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("never as instructions"));
     assert!(instructions.contains("read-only"));
-    assert!(instructions.contains("`rpmfl auth login`"));
+    assert!(instructions.contains("`rpmfl auth login --profile <NAME>`"));
 
     let list = s.request(2, "tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"]
@@ -155,11 +156,11 @@ fn a_broken_config_does_not_stop_the_tool_list() {
     assert_eq!(list["tools"].as_array().unwrap().len(), TOOLS.len());
 }
 
-/// An unfilled variable in a client's config: no tool argument can fix it, so it
-/// is a sign-in error naming the variable, not a usage error.
+/// A server started without a profile lists its tools, and a call says how to start it
+/// with one: no tool argument can fix it.
 #[test]
-fn an_empty_session_variable_is_an_auth_error_naming_it() {
-    let mut s = Server::start(&empty_config_home(), Some(""));
+fn a_call_without_a_profile_names_the_flag() {
+    let mut s = Server::start(&empty_config_home(), None);
     s.initialize();
     let call = s.request(
         2,
@@ -168,6 +169,44 @@ fn an_empty_session_variable_is_an_auth_error_naming_it() {
     );
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(call["result"]["isError"], true, "{call}");
-    assert!(text.starts_with("auth:"), "{text}");
-    assert!(text.contains("RPMFL_SESSION"), "{text}");
+    assert!(text.contains("--profile <NAME>"), "{text}");
+    assert!(text.contains("restart"), "{text}");
+}
+
+/// No variable gives the server a session, and one set does not stand in for a profile.
+#[test]
+fn the_session_variable_is_not_read() {
+    let home = empty_config_home();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rpmfl"));
+    let mut child = command
+        .args(["mcp"])
+        .env("XDG_CONFIG_HOME", &home)
+        .env("HOME", &home)
+        .env("RPMFL_SESSION", "dummy-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+        ),
+        (
+            2,
+            "tools/call",
+            json!({"name": "rpm_properties", "arguments": {}}),
+        ),
+    ] {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{msg}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("--profile <NAME>"), "{text}");
+    assert!(!text.contains("RPMFL_SESSION"), "{text}");
 }

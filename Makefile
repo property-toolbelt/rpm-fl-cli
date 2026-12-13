@@ -23,11 +23,14 @@ release:
 	$(CARGO) build --release
 	@$(SIGN)
 
+# `test-keys` gives the black-box tests their keychain in files and their clock; a
+# release has none of it.
 test:
-	$(CARGO) test --all
+	$(CARGO) test --all --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy -- -D warnings
 
 fmt:
 	$(CARGO) fmt --all
@@ -68,11 +71,19 @@ if [ -x "$$HOME/Dev/cli-common/scripts/dev-sign.sh" ]; then \
 else echo "cli-common/scripts/dev-sign.sh not found — $(SIGN_TARGET) left ad-hoc signed"; fi
 endef
 
-# Cheap sanity checks needing no config or network: version + top-level help.
+# Cheap sanity checks needing no config or network: version + top-level help; the
+# plain build holds none of the tests' variables; an account command without
+# --profile is exit 2 before any keychain read.
 smoke: release
 	./target/release/$(BIN) --version
 	./target/release/$(BIN) --help > /dev/null
 	./target/release/$(BIN) info > /dev/null
 	./target/release/$(BIN) mcp --list-tools > /dev/null
+	@for v in RPMFL_TEST_KEYS RPMFL_TEST_NOW; do \
+		if grep -aq "$$v" ./target/release/$(BIN); then echo "the plain build holds $$v"; exit 1; fi; \
+	done
+	@set +e; HOME=$(CURDIR)/target/smoke/home XDG_CONFIG_HOME=$(CURDIR)/target/smoke/config \
+		./target/release/$(BIN) ownerships >/dev/null 2>&1; code=$$?; set -e; test $$code -eq 2
+	@echo "smoke ok"
 
 verify: fmt-check lint test smoke

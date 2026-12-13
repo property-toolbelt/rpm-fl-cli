@@ -169,7 +169,14 @@ fn main() {
     if let Err(e) = run(&cli) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
+    if let Some(code) = EXIT_CODE.get() {
+        std::process::exit(*code);
+    }
 }
+
+/// The exit code of a command that printed its own failure (`auth key`), set before
+/// `run` returns, so it ends with every lock and guard dropped.
+static EXIT_CODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     // Before the config is read: listing the tools touches no file, and a bad
@@ -313,11 +320,12 @@ fn auth_cmd(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::SetCredential(args) => auth::set_credential(common, args, account),
         AuthCmd::Key(args) => {
             let keys = account.store.check_keys(&account.profile, args)?;
-            match keys.emit(common.json) {
-                0 => Ok(()),
-                // The document is out; an error returned would print another.
-                code => std::process::exit(code),
+            // The document is out; an error returned would print another. `main` exits
+            // with this code once every lock and guard here is dropped.
+            if let code @ 1.. = keys.emit(common.json) {
+                let _ = EXIT_CODE.set(code);
             }
+            Ok(())
         }
         AuthCmd::Reset(_) => unreachable!("needs no profile"),
     }
