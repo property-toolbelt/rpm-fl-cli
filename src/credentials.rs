@@ -119,6 +119,12 @@ pub struct Credentials {
     pub beside: Beside,
 }
 
+/// A portal host as a sign-in records it: the `base_url` without a trailing slash, in
+/// lower case.
+pub fn host_of(base_url: &str) -> String {
+    base_url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
 /// What is kept beside the secrets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Beside {
@@ -126,6 +132,10 @@ pub struct Beside {
     /// profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// The portal host they are for ([`host_of`] the profile's `base_url`): a password
+    /// and a session go to no other. Absent until the first sign-in with profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// When the code `pending` waits for was sent, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_sent_at: Option<u64>,
@@ -583,6 +593,7 @@ mod tests {
             pending: Some("dummy-pending".into()),
             beside: Beside {
                 username: Some("someone".into()),
+                host: Some("https://portal.example".into()),
                 code_sent_at: Some(1_800_000_000),
                 guard: PasswordGuard::default(),
             },

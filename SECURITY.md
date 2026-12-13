@@ -92,19 +92,19 @@ those. Cloudflare is your own account's, and we run no shared service.
 
 On Windows, whose Credential Manager holds 2,560 bytes per credential, a longer value is stored
 across several credentials with the suffix `.pk-split-` and read back whole. After a downgrade,
-run `rpmfl auth logout --forget` again from a current build: an older build's logout leaves the
+run `rpmfl --profile <NAME> auth logout --forget` again from a current build: an older build's logout leaves the
 parts.
 
 Prefer piping from a password manager over typing:
 
 ```console
 $ op read 'op://Private/your-portal-item/password' \
-    | rpmfl auth set-credential --stdin --overwrite
+    | rpmfl --profile <NAME> auth set-credential --stdin --overwrite
 ```
 
-`rpmfl auth logout --forget` removes the password, session, device token and `mcp
---http` token
-from the keychain and clears the config. It cannot reach a running `rpmfl mcp --http`,
+`rpmfl --profile <NAME> auth logout --forget` removes that profile's password, session,
+device token and parked login, and the `mcp --http` token. It changes no other profile's
+sign-in or settings, and none of the shared ones. It cannot reach a running `rpmfl mcp --http`,
 which read its token at the start and keeps accepting it until it stops, or a token in
 `$RPMFL_MCP_TOKEN`: stop the server (`launchctl bootout` for its launchd agent), and unset
 the variable if it is set.
@@ -118,4 +118,6 @@ locked, nothing sends it again until a person runs `auth retry` or stores anothe
 with no answer, or a 500, allows one more `auth login` after 15 minutes. A sign-in the
 portal wants a code for, with no terminal, requests no code: a code is a text message to
 a person. It is on record as needing one, and no run without a person sends the password
-again.
+again. A sign-in records the host it was made at: after the profile's `base_url`
+changes, its password, session and device trust go to no other host until a person
+stores a password for the new one.

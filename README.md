@@ -102,7 +102,11 @@ rpmfl --profile home auth retry               # send it once more, after you che
 rpmfl --profile home auth login --overwrite   # store another password and sign in
 ```
 
-`auth retry` with nothing on record says so and sends nothing. [`docs/api.md`](docs/api.md)
+`auth retry` with nothing on record says so and sends nothing.
+
+A sign-in is for the portal host it was made at. After `config set base_url` points a
+profile at another host, its stored password and session are sent nowhere (exit 3,
+`account_mismatch`) until `auth login --overwrite` stores a password for the new one. [`docs/api.md`](docs/api.md)
 covers the device-trust behaviour and the send-code endpoint, which is an XHR
 rather than the form the page appears to submit.
 

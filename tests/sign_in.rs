@@ -214,13 +214,20 @@ fn serve(stream: TcpStream, state: &Mutex<(Answer, Proof, Seen)>) {
                 ("200 OK", None, None, r#"{"success":true}"#.into())
             }
             (false, p) if p.starts_with("/oportal/api/") => {
-                let live = cookie(&head, "_oportal_session").is_some_and(|c| s.2.live.contains(&c));
+                let sent = cookie(&head, "_oportal_session");
+                let live = sent.as_ref().is_some_and(|c| s.2.live.contains(c));
                 match (proof, live) {
                     (Proof::Down, _) => ("503 Service Unavailable", None, None, String::new()),
-                    (Proof::Works, true) => ("200 OK", None, None, OWNERSHIPS.into()),
+                    // The portal rotates the session on a read it answers.
+                    (Proof::Works, true) => {
+                        let rotated = format!("{}-r", sent.unwrap_or_default());
+                        s.2.live.push(rotated.clone());
+                        ("200 OK", Some(rotated), None, OWNERSHIPS.into())
+                    }
+                    // And sets an anonymous one on its way to the login page.
                     _ => (
                         "302 Found",
-                        None,
+                        Some("dummy-anonymous".into()),
                         Some("/oportal/users/log_in"),
                         String::new(),
                     ),
@@ -394,10 +401,16 @@ fn a_trusted_device_signs_in_without_a_code() {
     is(home.read(), SIGNED_IN);
     assert_eq!((portal.sent(), portal.codes()), (1, 0));
     assert_eq!(portal.state.lock().unwrap().2.passwords, ["dummy-one"]);
+    // The session the read rotated is kept.
+    let stored = || std::fs::read_to_string(home.app().join("test-keys/session")).unwrap();
+    let kept = stored();
+    assert!(kept.starts_with("dummy-live-1-r"), "{kept}");
     portal.end_sessions();
     let (code, _) = home.read();
     assert_eq!(code, 3);
     assert_eq!(portal.sent(), 1);
+    // The cookie the portal set on its way to the login page is not.
+    assert_eq!(stored(), kept);
 }
 
 /// Each answer to the password, the reason a later run stops with, and how often the
@@ -536,4 +549,54 @@ fn a_test_run_reaches_no_portal_off_this_machine() {
         assert_eq!(code, 2, "{args:?}");
     }
     assert_eq!(portal.sent(), 0);
+}
+
+/// A sign-in is for the host it was made at. After `base_url` changes, the stored password
+/// and session go to no other host until a person stores a password for it: also for the
+/// sign-in from before profiles, which says nothing of its host.
+#[test]
+fn a_changed_host_gets_no_stored_password_or_session() {
+    for signed_in in [false, true] {
+        let first = Portal::start(Answer::Taken);
+        let home = Home::adopted(&first);
+        if signed_in {
+            is(home.login(), SIGNED_IN);
+        }
+        let other = Portal::start(Answer::Taken);
+        home.ok(&[
+            "--profile",
+            "home",
+            "config",
+            "set",
+            "base_url",
+            &other.base(),
+        ]);
+        for args in [
+            &["auth", "login"][..],
+            &["ownerships"],
+            &["auth", "retry", "--force"],
+        ] {
+            let (code, reason) = outcome(&home.run(None, args, ""));
+            match (args, signed_in) {
+                // Nothing on record: retry has nothing to send either way.
+                (["auth", "retry", ..], _) => assert_eq!(code, 0, "{args:?}"),
+                // Never signed in: no session to send.
+                (["ownerships"], false) => assert_eq!(code, 3, "{args:?}"),
+                _ => assert_eq!((code, reason.as_str()), (3, "account_mismatch"), "{args:?}"),
+            }
+        }
+        assert_eq!(other.sent(), 0, "signed in first: {signed_in}");
+        let reached = other.state.lock().unwrap().2.live.len();
+        assert_eq!(reached, 0);
+
+        // A password stored for this host goes to it.
+        home.run(
+            None,
+            &["auth", "login", "--overwrite", "--stdin"],
+            "dummy-two\n",
+        )
+        .code(3);
+        assert_eq!(other.sent(), 1, "signed in first: {signed_in}");
+        assert_eq!(first.sent(), usize::from(signed_in));
+    }
 }

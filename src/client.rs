@@ -94,6 +94,9 @@ pub struct Portal {
     verbose: bool,
     /// Suppress stall notes (`-q`).
     quiet: bool,
+    /// Whether the last read was answered as a signed-in one: a 2xx with JSON, not a
+    /// redirect to the login or code page. Only then is the cookie in the jar a session.
+    read_signed_in: std::cell::Cell<bool>,
 }
 
 impl Portal {
@@ -114,7 +117,14 @@ impl Portal {
             base,
             verbose: false,
             quiet: false,
+            read_signed_in: std::cell::Cell::new(false),
         })
+    }
+
+    /// Whether the last read was answered as a signed-in one, so the session cookie the
+    /// jar holds now is one to keep.
+    pub fn read_signed_in(&self) -> bool {
+        self.read_signed_in.get()
     }
 
     /// Wire in the family diagnostics flags. Verbose output goes to stderr
@@ -341,12 +351,13 @@ impl Portal {
         // itself proof the password was accepted. Reading the URL first made
         // a bad password look like a device challenge, and the CLI went on to
         // ask for a code that could never be sent.
-        if rejected_credentials(&body) || url.contains("/users/log_in") {
-            let why = match body.to_lowercase().contains("locked") {
+        let shown = visible_text(&body, usize::MAX);
+        if rejected_credentials(&shown) || url.contains("/users/log_in") {
+            let why = match says_locked(&shown) {
                 true => Why::Locked,
                 false => Why::Refused,
             };
-            let said = match rejected_credentials(&body) {
+            let said = match rejected_credentials(&shown) {
                 true => "the portal rejected the email or password".to_string(),
                 false => format!(
                     "login did not complete — the portal said: {:?}",
@@ -499,7 +510,9 @@ impl Portal {
                 started.elapsed().as_secs_f32()
             );
         }
-        self.handle(resp, path)
+        let read = self.handle(resp, path);
+        self.read_signed_in.set(read.is_ok());
+        read
     }
 
     /// Map the portal's responses onto the family exit codes.
@@ -663,7 +676,17 @@ fn last_four(number: &str) -> Option<String> {
     (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
 }
 
-/// Does this page carry the portal's bad-credentials flash?
+/// Whether the text a page shows says the account is locked: the word "locked" on its
+/// own, not inside "blocked" or "unlocked".
+fn says_locked(shown: &str) -> bool {
+    shown
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "locked")
+}
+
+/// Does the text a page shows carry the portal's bad-credentials flash? Given the
+/// page's visible text, so a script or an attribute cannot.
 fn rejected_credentials(html: &str) -> bool {
     let lower = html.to_lowercase();
     lower.contains("email and password combination you entered is invalid")
@@ -881,6 +904,32 @@ mod tests {
         assert!(!rejected_credentials(
             "<p>The device you are logging in from is not recognized.</p>"
         ));
+    }
+
+    #[test]
+    fn locked_is_a_word_the_page_shows() {
+        let page = |text: &str| {
+            visible_text(
+                &format!("<html><script>var locked = 1;</script><p>{text}</p></html>"),
+                usize::MAX,
+            )
+        };
+        assert!(says_locked(&page("Your account is locked.")));
+        assert!(says_locked(&page("LOCKED: too many attempts")));
+        for text in [
+            "Invalid email or password.",
+            "Requests are blocked",
+            "Your account was unlocked",
+        ] {
+            assert!(!says_locked(&page(text)), "{text}");
+        }
+        assert!(
+            !says_locked(&page("Sign in")),
+            "a script's word is not shown"
+        );
+        assert!(!rejected_credentials(&page(
+            "<span data-x=\"invalid email or password\"></span>Sign in"
+        )));
     }
 
     #[test]

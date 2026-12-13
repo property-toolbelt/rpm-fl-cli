@@ -418,9 +418,9 @@ fn change(
             if let (Some(url), "base_url") = (value, key) {
                 pk_cli_core::transport::require_secure_url(url)?;
             }
-            if key == "username" {
-                // A sign-in from before profiles says whose it is only by the name that
-                // changes.
+            {
+                // A sign-in from before profiles says whose it is, and which host it is
+                // for, only by the name and the host that change.
                 as_profile(cli, store, &|ctx| ctx.account.record_owner()).or_else(|e| {
                     // A profile with no host yet has no sign-in to record.
                     match e.exit_code() {

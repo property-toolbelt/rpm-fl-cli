@@ -77,7 +77,10 @@ pub fn login(
         let mut latest = account.latest()?;
         asks(&latest)?;
         match &password {
-            Some(new) => latest.new_password(username, Sensitive::new(new.expose()))?,
+            Some(new) => {
+                latest.new_password(username, Sensitive::new(new.expose()))?;
+                account.stamp(&mut latest, username);
+            }
             None => account.check_owner(&latest)?,
         }
         if args.base.no_verify {
@@ -270,7 +273,9 @@ pub fn set_credential(
                 "a password is already stored; pass --overwrite to replace it".into(),
             ));
         }
-        c.new_password(username, Sensitive::new(secret.expose()))
+        c.new_password(username, Sensitive::new(secret.expose()))?;
+        account.stamp(c, username);
+        Ok(())
     })?;
     say(common, || {
         format!(

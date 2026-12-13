@@ -2,7 +2,7 @@
 name = "rpm-fl-cli"
 version = "0.4.0"
 edition = "2021"
-# pk-cli-auth (cli-common v0.27.0) needs 1.89.
+# The newest Rust the cli-common crates this pins need: 1.89.
 rust-version = "1.89"
 description = "Real Property Management (AppFolio) owner portal from the command line — Keychain-secured, agent-friendly. Unofficial."
 license = "AGPL-3.0-only"

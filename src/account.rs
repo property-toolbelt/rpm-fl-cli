@@ -18,7 +18,7 @@ use pk_cli_core::{CliError, Reason};
 use crate::client::{CodeChannel, LoginOutcome, Portal};
 use crate::config::Config;
 use crate::credentials::{
-    adopted, test_portal_only, Credentials, Need, Sensitive, Store, CODE_LIFE_SECS,
+    adopted, host_of, test_portal_only, Credentials, Need, Sensitive, Store, CODE_LIFE_SECS,
 };
 use crate::BIN;
 
@@ -39,6 +39,11 @@ pub struct Account<'a> {
     /// Whose a sign-in is that does not say: the username from before profiles, for the
     /// profile that adopted it.
     earlier: Option<String>,
+    /// The portal host configured for the profile now, when it has one.
+    host: Option<String>,
+    /// Which host a sign-in is for that does not say: the `base_url` from before
+    /// profiles, for the profile that adopted it.
+    earlier_host: Option<String>,
     /// The session this command reads with, and whose it is.
     session: RefCell<Option<Credentials>>,
     /// The sign-in as this command has read or written it last, under the lock: what
@@ -84,6 +89,12 @@ impl<'a> Account<'a> {
         Ok(Self {
             username: cfg.username(&profile)?,
             earlier: cfg.username.clone().filter(|_| adopted(&profile)),
+            host: cfg.base_url(&profile).ok().map(|b| host_of(&b)),
+            earlier_host: cfg
+                .base_url
+                .as_deref()
+                .filter(|_| adopted(&profile))
+                .map(host_of),
             store,
             config,
             cfg,
@@ -127,6 +138,7 @@ impl<'a> Account<'a> {
     /// Refuse a sign-in stored for another email than the one configured now: its
     /// session is another account's, and its password would go out under the wrong name.
     pub fn check_owner(&self, stored: &Credentials) -> Result<(), CliError> {
+        self.check_host(stored)?;
         let theirs = stored.beside.username.as_ref().or(self.earlier.as_ref());
         let (Some(theirs), Some(now)) = (theirs, &self.username) else {
             return Ok(());
@@ -147,20 +159,66 @@ impl<'a> Account<'a> {
         )))
     }
 
-    /// Write into an entry from before profiles whose it is, before `config` changes the
-    /// name that says so now.
-    pub fn record_owner(&self) -> Result<(), CliError> {
-        let Some(owner) = &self.earlier else {
+    /// Refuse a sign-in made at another host than the `base_url` configured now: its
+    /// password and session would go to a portal they are not for.
+    fn check_host(&self, stored: &Credentials) -> Result<(), CliError> {
+        let theirs = stored.beside.host.as_ref().or(self.earlier_host.as_ref());
+        let (Some(theirs), Some(now)) = (theirs, &self.host) else {
             return Ok(());
         };
-        if !self
-            .stored()
-            .map(|c| c.beside.username.is_none() && !c.no_secret())?
-        {
+        if stored.no_secret() || theirs == now {
+            return Ok(());
+        }
+        let name = self.name();
+        Err(CliError::Auth(format!(
+            "the sign-in stored for profile `{name}` was made at another portal host than the \
+             `base_url` configured for it now; nothing was sent"
+        ))
+        .because(Reason::AccountMismatch)
+        .with_remedy(format!(
+            "store the password for this host with `{BIN} auth login --overwrite --profile \
+             {name}`, or set the earlier host again with `{BIN} config set base_url <URL> \
+             --profile {name}`"
+        )))
+    }
+
+    /// Mark a sign-in with this profile's email and host, as one sent or stored now is.
+    /// The device trust and a parked login of another host are no use at this one, and
+    /// are not sent to it.
+    pub fn stamp(&self, c: &mut Credentials, username: &str) {
+        c.beside.username = Some(username.to_string());
+        let Some(host) = &self.host else {
+            return;
+        };
+        let theirs = c.beside.host.as_ref().or(self.earlier_host.as_ref());
+        if theirs.is_some_and(|theirs| theirs != host) {
+            c.device = None;
+            c.spend_code();
+        }
+        c.beside.host = Some(host.clone());
+    }
+
+    /// Write into an entry from before profiles whose it is and which host it is for,
+    /// before `config` changes the name or the host that says so now.
+    pub fn record_owner(&self) -> Result<(), CliError> {
+        if self.earlier.is_none() && self.earlier_host.is_none() {
+            return Ok(());
+        }
+        let missing = |c: &Credentials| {
+            !c.no_secret()
+                && ((c.beside.username.is_none() && self.earlier.is_some())
+                    || (c.beside.host.is_none() && self.earlier_host.is_some()))
+        };
+        if !self.stored().map(|c| missing(&c))? {
             return Ok(());
         }
         self.update(|c| {
-            c.beside.username.get_or_insert_with(|| owner.clone());
+            if let Some(owner) = &self.earlier {
+                c.beside.username.get_or_insert_with(|| owner.clone());
+            }
+            if let Some(host) = &self.earlier_host {
+                c.beside.host.get_or_insert_with(|| host.clone());
+            }
             Ok(())
         })
     }
@@ -253,8 +311,13 @@ impl<'a> Account<'a> {
     }
 
     /// Store the session cookie the portal rotated during a read, while the one it
-    /// started with is still the stored one. A read does not fail for it.
+    /// started with is still the stored one. A read does not fail for it. Only after a
+    /// read answered as a signed-in one: a cookie a redirect to the login or code page
+    /// set is no session, and a run nobody watches writes no keychain item for it.
     pub fn keep_rotated(&self, portal: &Portal) {
+        if !portal.read_signed_in() {
+            return;
+        }
         let Ok(used) = self.session().map(|c| c.session) else {
             return;
         };
@@ -351,7 +414,7 @@ impl<'a> Account<'a> {
             },
         )?;
         // The portal took it: nothing that fails from here on speaks against it.
-        latest.beside.username = Some(username.to_string());
+        self.stamp(latest, username);
         self.put(latest)?;
         match (outcome, channel) {
             (LoginOutcome::TwoFactorRequired, Some(channel)) => {

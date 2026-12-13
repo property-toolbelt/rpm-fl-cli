@@ -47,6 +47,13 @@ profile keeps its sign-in in a vault whose key is in the keychain.
   page; a check that fails any other way keeps the session. 400, 403, 404, 429 and 502-504,
   or no connection, judge nothing.
 - `auth status` shows `password_block`.
+- A sign-in records the portal host it was made at, as it records the email. After a
+  profile's `base_url` changes, its stored password and session go nowhere (exit 3,
+  `account_mismatch`) until `auth login --overwrite` stores a password for the new host,
+  which also drops the old host's device trust and parked login. The sign-in from before
+  profiles is marked with the earlier `base_url` before `config set base_url` changes it.
+- A session cookie the portal rotates is stored only after a read it answered as signed
+  in, never one set on a redirect to the login or code page.
 
 **New**
 
